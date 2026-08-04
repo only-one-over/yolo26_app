@@ -120,6 +120,7 @@ class _FakeCapture:
     def release(self):
         self.released = True
 
+
 class UiReliabilityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -162,11 +163,17 @@ class UiReliabilityTests(unittest.TestCase):
         trainer._on_train_start(fake_ultralytics_trainer)
 
         self.assertEqual(reported_dirs, [str(Path("runs/train2"))])
+
     def test_realtime_inference_restarts_with_a_new_worker_after_stop(self):
         first_capture = _FakeCapture()
         second_capture = _FakeCapture()
-        with patch("yolo26_app.ui.inference._InferenceWorker", _FakeInferenceWorker), \
-                patch("yolo26_app.ui.inference.cv2.VideoCapture", side_effect=[first_capture, second_capture]):
+        with (
+            patch("yolo26_app.ui.inference._InferenceWorker", _FakeInferenceWorker),
+            patch(
+                "yolo26_app.ui.inference.cv2.VideoCapture",
+                side_effect=[first_capture, second_capture],
+            ),
+        ):
             widget = inference_ui.TestWidget()
             widget.predictor.model = object()
 
@@ -204,6 +211,36 @@ class UiReliabilityTests(unittest.TestCase):
 
         self.assertEqual(received_sessions, [widget.predictor.session])
         widget.deleteLater()
+
+    def test_model_load_failure_shows_original_error(self):
+        widget = inference_ui.TestWidget()
+
+        with patch.object(QMessageBox, "critical") as critical:
+            widget._on_model_loaded(
+                False, "bad.engine", {}, "RuntimeError: TensorRT version mismatch"
+            )
+
+        self.assertEqual(critical.call_args.args[1], "模型加载失败")
+        self.assertIn("TensorRT version mismatch", critical.call_args.args[2])
+        widget.deleteLater()
+
+    def test_blocking_worker_stop_reports_deferred_completion(self):
+        workers = [
+            (inference_ui._ValidateWorker(MagicMock(), "data.yaml"), "模型验证"),
+            (inference_ui._ExportWorker(MagicMock(), "engine", "models"), "模型导出"),
+            (inference_ui._ImagePredictWorker(MagicMock(), "image.jpg", 0.25, 0.7), "图片推理"),
+        ]
+
+        for worker, operation in workers:
+            messages = []
+            worker.stop_status_signal.connect(messages.append)
+            with patch.object(worker, "isRunning", return_value=True):
+                message = worker.request_stop()
+
+            self.assertTrue(worker.stop_requested)
+            self.assertIn(operation, message)
+            self.assertIn("无法立即取消", message)
+            self.assertEqual(messages, [message])
 
     def test_close_event_blocks_while_worker_is_running(self):
         widget = inference_ui.TestWidget()
@@ -302,8 +339,9 @@ class UiReliabilityTests(unittest.TestCase):
         widget._annotations_dict = {"first.jpg": [], "second.jpg": []}
         widget._image_list_widget.setCurrentRow(0)
 
-        with patch.object(QApplication, "activeModalWidget", return_value=None), patch.object(
-            QApplication, "focusWidget", return_value=None
+        with (
+            patch.object(QApplication, "activeModalWidget", return_value=None),
+            patch.object(QApplication, "focusWidget", return_value=None),
         ):
             widget._go_to_next_image()
             self.assertEqual(widget._image_list_widget.currentRow(), 1)
@@ -391,7 +429,6 @@ class UiReliabilityTests(unittest.TestCase):
         finally:
             recovery_path.unlink(missing_ok=True)
 
-
     def test_media_directory_scan_recurses_supported_images_and_videos(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -410,8 +447,12 @@ class UiReliabilityTests(unittest.TestCase):
 
             self.assertEqual(len(image_files), len(IMAGE_EXTENSIONS))
             self.assertEqual(len(video_files), len(VIDEO_EXTENSIONS))
-            self.assertTrue(all(Path(path).suffix.lower() in IMAGE_EXTENSIONS for path in image_files))
-            self.assertTrue(all(Path(path).suffix.lower() in VIDEO_EXTENSIONS for path in video_files))
+            self.assertTrue(
+                all(Path(path).suffix.lower() in IMAGE_EXTENSIONS for path in image_files)
+            )
+            self.assertTrue(
+                all(Path(path).suffix.lower() in VIDEO_EXTENSIONS for path in video_files)
+            )
             widget.deleteLater()
 
     def test_media_import_worker_scans_and_copies_images(self):
@@ -513,9 +554,11 @@ class UiReliabilityTests(unittest.TestCase):
             root = Path(temp_dir)
 
             widget = AnnotateWidget()
-            with patch.object(QFileDialog, "getExistingDirectory", return_value=str(root)), \
-                    patch.object(widget, "_ask_video_frame_interval", return_value=2.0), \
-                    patch.object(widget, "_start_media_import") as start_import:
+            with (
+                patch.object(QFileDialog, "getExistingDirectory", return_value=str(root)),
+                patch.object(widget, "_ask_video_frame_interval", return_value=2.0),
+                patch.object(widget, "_start_media_import") as start_import,
+            ):
                 widget._import_directory()
 
             start_import.assert_called_once_with(
@@ -563,8 +606,10 @@ class UiReliabilityTests(unittest.TestCase):
         widget._add_image_item("first.jpg")
         widget._add_image_item("second.jpg")
 
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
-                patch.object(widget, "_schedule_autosave") as autosave:
+        with (
+            patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes),
+            patch.object(widget, "_schedule_autosave") as autosave,
+        ):
             widget._clear_imported_images()
 
         self.assertEqual(widget._image_list, [])
@@ -581,8 +626,10 @@ class UiReliabilityTests(unittest.TestCase):
         widget._current_image_path = "first.jpg"
         widget._add_image_item("first.jpg")
 
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No), \
-                patch.object(widget, "_schedule_autosave") as autosave:
+        with (
+            patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No),
+            patch.object(widget, "_schedule_autosave") as autosave,
+        ):
             widget._clear_imported_images()
 
         self.assertEqual(widget._image_list, ["first.jpg"])
@@ -591,6 +638,7 @@ class UiReliabilityTests(unittest.TestCase):
         self.assertEqual(widget._image_list_widget.count(), 1)
         autosave.assert_not_called()
         widget.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main()

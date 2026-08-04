@@ -32,15 +32,17 @@ class YOLOPredictor:
         self.model_path: str = ""
         self._is_onnx: bool = False
         self._model_task: str = ""
+        self._last_load_error: str = ""
 
     @_serialized_model_access
     def load_model(self, path: str, task: str = "") -> bool:
-        if self.model is not None:
-            del self.model
-            import torch
-
-            torch.cuda.empty_cache()
         try:
+            self._last_load_error = ""
+            if self.model is not None:
+                del self.model
+                import torch
+
+                torch.cuda.empty_cache()
             if task and path.lower().endswith((".onnx", ".engine")):
                 self.model = YOLO(path, task=task)
                 self._model_task = task
@@ -51,22 +53,42 @@ class YOLOPredictor:
             self._is_onnx = path.lower().endswith(".onnx")
             self.session.set_model(self.model, task=self._model_task)
             return True
-        except Exception:
+        except Exception as exc:
+            self._last_load_error = (
+                f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            )
+            logger.exception("模型加载失败: %s", path)
             self.model = None
             self.model_path = ""
             self._is_onnx = False
             self._model_task = ""
             self.session.set_model(None)
             return False
+
     @_serialized_model_access
-    def predict_image(self, image_path: str, conf: float = 0.25, iou: float = 0.7, imgsz: int = 640, device: str = "", max_det: int = 300) -> Tuple[np.ndarray, object]:
+    def get_last_load_error(self) -> str:
+        """Return the original error from the most recent model loading attempt."""
+        return self._last_load_error
+
+    @_serialized_model_access
+    def predict_image(
+        self,
+        image_path: str,
+        conf: float = 0.25,
+        iou: float = 0.7,
+        imgsz: int = 640,
+        device: str = "",
+        max_det: int = 300,
+    ) -> Tuple[np.ndarray, object]:
         if self.model is None:
             return np.array([]), None
         image = cv2.imdecode(np.fromfile(image_path, dtype=np.uint8), cv2.IMREAD_COLOR)
         if image is None:
             return np.array([]), None
         quantize = self._should_quantize()
-        predict_kwargs = dict(source=image, conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, verbose=False)
+        predict_kwargs = dict(
+            source=image, conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, verbose=False
+        )
         if quantize is not None:
             predict_kwargs["quantize"] = quantize
         if device:
@@ -80,11 +102,21 @@ class YOLOPredictor:
         return image, None
 
     @_serialized_model_access
-    def predict_frame(self, frame_np: np.ndarray, conf: float = 0.25, iou: float = 0.7, imgsz: int = 640, device: str = "", max_det: int = 300) -> Tuple[np.ndarray, object]:
+    def predict_frame(
+        self,
+        frame_np: np.ndarray,
+        conf: float = 0.25,
+        iou: float = 0.7,
+        imgsz: int = 640,
+        device: str = "",
+        max_det: int = 300,
+    ) -> Tuple[np.ndarray, object]:
         if self.model is None:
             return frame_np, None
         quantize = self._should_quantize()
-        predict_kwargs = dict(source=frame_np, conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, verbose=False)
+        predict_kwargs = dict(
+            source=frame_np, conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, verbose=False
+        )
         if quantize is not None:
             predict_kwargs["quantize"] = quantize
         if device:
@@ -119,12 +151,20 @@ class YOLOPredictor:
                 result["map50_95"] = float(metrics.seg.map) if metrics.seg.map is not None else 0.0
             # 可选：同时显示 box 指标
             if hasattr(metrics, "box"):
-                result["box_map50"] = float(metrics.box.map50) if metrics.box.map50 is not None else 0.0
-                result["box_map50_95"] = float(metrics.box.map) if metrics.box.map is not None else 0.0
+                result["box_map50"] = (
+                    float(metrics.box.map50) if metrics.box.map50 is not None else 0.0
+                )
+                result["box_map50_95"] = (
+                    float(metrics.box.map) if metrics.box.map is not None else 0.0
+                )
         elif task == "pose":
             if hasattr(metrics, "pose"):
-                result["map50"] = float(metrics.pose.map50) if metrics.pose.map50 is not None else 0.0
-                result["map50_95"] = float(metrics.pose.map) if metrics.pose.map is not None else 0.0
+                result["map50"] = (
+                    float(metrics.pose.map50) if metrics.pose.map50 is not None else 0.0
+                )
+                result["map50_95"] = (
+                    float(metrics.pose.map) if metrics.pose.map is not None else 0.0
+                )
         elif task == "classify":
             if hasattr(metrics, "top1"):
                 result["top1"] = float(metrics.top1) if metrics.top1 is not None else 0.0
@@ -364,7 +404,7 @@ class YOLOPredictor:
         device: str = "",
     ) -> Tuple[bool, str]:
         """Verify an exported runtime model by running a dummy inference.
-        
+
         Returns:
             Tuple of (success, error_message). If success is True, error_message is empty.
         """
@@ -387,6 +427,7 @@ class YOLOPredictor:
             finally:
                 del test_model
                 import torch
+
                 torch.cuda.empty_cache()
         except Exception as e:
             return False, str(e)
@@ -415,6 +456,7 @@ class YOLOPredictor:
             return None
         try:
             import torch
+
             return 16 if torch.cuda.is_available() else None
         except ImportError:
             return None
@@ -423,6 +465,7 @@ class YOLOPredictor:
         """Try to infer task type from ONNX model metadata."""
         try:
             import onnx
+
             model = onnx.load(path, load_external_data=False)
             # Check metadata_props for task
             for prop in model.metadata_props:
@@ -467,7 +510,15 @@ class YOLOPredictor:
                     cls_id = int(box.cls[0])
                     cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 0), 2)
                     label = f"{cls_id} {conf:.2f}"
-                    cv2.putText(annotated, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+                    cv2.putText(
+                        annotated,
+                        label,
+                        (x1, y1 - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.5,
+                        (0, 255, 0),
+                        2,
+                    )
         except Exception:
             pass
         try:

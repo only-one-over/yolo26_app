@@ -2,6 +2,7 @@ import os
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -221,3 +222,15 @@ def test_yolo_sam_batch_worker_uses_shared_session_model(tmp_path: Path):
     assert total == 1
     assert str(image_path) in results
     assert results[str(image_path)][0].item_type == "polygon"
+
+
+def test_predictor_preserves_original_model_load_error():
+    predictor = YOLOPredictor()
+
+    with patch(
+        "yolo26_app.core.predictor.YOLO", side_effect=RuntimeError("CUDA initialization failed")
+    ):
+        assert not predictor.load_model("broken.engine", task="detect")
+
+    assert predictor.get_last_load_error() == "RuntimeError: CUDA initialization failed"
+    assert predictor.model is None

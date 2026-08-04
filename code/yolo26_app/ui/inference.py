@@ -42,6 +42,7 @@ logger = get_logger(__name__)
 class _ValidateWorker(QThread):
     done_signal = pyqtSignal(dict)
     error_signal = pyqtSignal(str)
+    stop_status_signal = pyqtSignal(str)
 
     def __init__(self, predictor: YOLOPredictor, data_path: str) -> None:
         super().__init__()
@@ -49,9 +50,16 @@ class _ValidateWorker(QThread):
         self.data_path = data_path
         self._stop_flag = False
 
-    def request_stop(self) -> None:
-        """设置停止标志，由 run() 协作检查。"""
+    def request_stop(self) -> str:
+        """Request cancellation and report whether the current operation can stop now."""
         self._stop_flag = True
+        message = (
+            "已请求停止；当前模型验证无法立即取消，将在本阶段完成后停止。"
+            if self.isRunning()
+            else "模型验证已取消。"
+        )
+        self.stop_status_signal.emit(message)
+        return message
 
     @property
     def stop_requested(self) -> bool:
@@ -74,6 +82,7 @@ class _ValidateWorker(QThread):
 
 class _ExportWorker(QThread):
     done_signal = pyqtSignal(str, bool, str)  # path, success, error_msg
+    stop_status_signal = pyqtSignal(str)
     error_signal = pyqtSignal(str)
 
     def __init__(self, predictor: YOLOPredictor, format: str, output_dir: str, **kwargs) -> None:
@@ -84,9 +93,16 @@ class _ExportWorker(QThread):
         self.kwargs = kwargs
         self._stop_flag = False
 
-    def request_stop(self) -> None:
-        """设置停止标志，由 run() 协作检查。"""
+    def request_stop(self) -> str:
+        """Request cancellation and report whether the current operation can stop now."""
         self._stop_flag = True
+        message = (
+            "已请求停止；当前模型导出无法立即取消，将在本阶段完成后停止。"
+            if self.isRunning()
+            else "模型导出已取消。"
+        )
+        self.stop_status_signal.emit(message)
+        return message
 
     @property
     def stop_requested(self) -> bool:
@@ -97,7 +113,9 @@ class _ExportWorker(QThread):
             self.error_signal.emit("任务已取消")
             return
         try:
-            exported_path, success, error_msg = self.predictor.export_model(self.format, self.output_dir, **self.kwargs)
+            exported_path, success, error_msg = self.predictor.export_model(
+                self.format, self.output_dir, **self.kwargs
+            )
             if self._stop_flag:
                 self.error_signal.emit("任务已取消")
             else:
@@ -110,8 +128,18 @@ class _ExportWorker(QThread):
 class _ImagePredictWorker(QThread):
     done_signal = pyqtSignal(np.ndarray, object)
     error_signal = pyqtSignal(str)
+    stop_status_signal = pyqtSignal(str)
 
-    def __init__(self, predictor, image_path: str, conf: float, iou: float, imgsz: int = 640, device: str = "", max_det: int = 300) -> None:
+    def __init__(
+        self,
+        predictor,
+        image_path: str,
+        conf: float,
+        iou: float,
+        imgsz: int = 640,
+        device: str = "",
+        max_det: int = 300,
+    ) -> None:
         super().__init__()
         self.predictor = predictor
         self.image_path = image_path
@@ -122,9 +150,16 @@ class _ImagePredictWorker(QThread):
         self.max_det = max_det
         self._stop_flag = False
 
-    def request_stop(self) -> None:
-        """设置停止标志，由 run() 协作检查。"""
+    def request_stop(self) -> str:
+        """Request cancellation and report whether the current operation can stop now."""
         self._stop_flag = True
+        message = (
+            "已请求停止；当前图片推理无法立即取消，将在本阶段完成后停止。"
+            if self.isRunning()
+            else "图片推理已取消。"
+        )
+        self.stop_status_signal.emit(message)
+        return message
 
     @property
     def stop_requested(self) -> bool:
@@ -136,8 +171,12 @@ class _ImagePredictWorker(QThread):
             return
         try:
             annotated, results = self.predictor.predict_image(
-                self.image_path, conf=self.conf, iou=self.iou,
-                imgsz=self.imgsz, device=self.device, max_det=self.max_det
+                self.image_path,
+                conf=self.conf,
+                iou=self.iou,
+                imgsz=self.imgsz,
+                device=self.device,
+                max_det=self.max_det,
             )
             if self._stop_flag:
                 self.error_signal.emit("任务已取消")
@@ -169,7 +208,15 @@ class _InferenceWorker(QThread):
     def is_busy(self) -> bool:
         return self._busy
 
-    def submit(self, frame: np.ndarray, conf: float, iou: float, imgsz: int = 640, device: str = "", max_det: int = 300) -> None:
+    def submit(
+        self,
+        frame: np.ndarray,
+        conf: float,
+        iou: float,
+        imgsz: int = 640,
+        device: str = "",
+        max_det: int = 300,
+    ) -> None:
         self._mutex.lock()
         self._frame = frame.copy()
         self._conf = conf
@@ -225,7 +272,8 @@ class _InferenceWorker(QThread):
 
 class _ModelLoadWorker(QThread):
     """后台加载模型，避免 ONNX warmup / CUDA 初始化阻塞 UI。"""
-    finished_signal = pyqtSignal(bool, str, dict)  # success, model_path, model_info
+
+    finished_signal = pyqtSignal(bool, str, dict, str)  # success, model_path, model_info, error
 
     def __init__(self, predictor: YOLOPredictor, model_path: str, task: str = "") -> None:
         super().__init__()
@@ -237,9 +285,11 @@ class _ModelLoadWorker(QThread):
         try:
             success = self._predictor.load_model(self._model_path, task=self._task)
             info = self._predictor.get_model_info() if success else {}
-            self.finished_signal.emit(success, self._model_path, info)
-        except Exception:
-            self.finished_signal.emit(False, self._model_path, {})
+            error = "" if success else self._predictor.get_last_load_error()
+            self.finished_signal.emit(success, self._model_path, info, error)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            self.finished_signal.emit(False, self._model_path, {}, error)
 
 
 class TestWidget(QWidget):
@@ -306,7 +356,9 @@ class TestWidget(QWidget):
 
         path_layout = QHBoxLayout()
         self.model_path_edit = QLineEdit()
-        self.model_path_edit.setPlaceholderText("选择模型文件 (.pt/.onnx/.torchscript/.xml/.engine)")
+        self.model_path_edit.setPlaceholderText(
+            "选择模型文件 (.pt/.onnx/.torchscript/.xml/.engine)"
+        )
         path_layout.addWidget(self.model_path_edit)
         self.browse_btn = QPushButton("浏览")
         self.browse_btn.clicked.connect(self._on_browse_model)
@@ -510,13 +562,13 @@ class TestWidget(QWidget):
             # 自由空间模式:清空
             self._project_config = None
             self.model_path_edit.setText("")
-            if hasattr(self, '_batch_images'):
+            if hasattr(self, "_batch_images"):
                 self._batch_images = []
-            if hasattr(self, '_batch_index'):
+            if hasattr(self, "_batch_index"):
                 self._batch_index = 0
-            if hasattr(self, 'prev_btn'):
+            if hasattr(self, "prev_btn"):
                 self.prev_btn.setVisible(False)
-            if hasattr(self, 'next_btn'):
+            if hasattr(self, "next_btn"):
                 self.next_btn.setVisible(False)
             return
         self._project_config = config
@@ -530,13 +582,13 @@ class TestWidget(QWidget):
                 best_path = str(best_paths[0])
         self.model_path_edit.setText(best_path)
         # 清空批量推理图片列表
-        if hasattr(self, '_batch_images'):
+        if hasattr(self, "_batch_images"):
             self._batch_images = []
-        if hasattr(self, '_batch_index'):
+        if hasattr(self, "_batch_index"):
             self._batch_index = 0
-        if hasattr(self, 'prev_btn'):
+        if hasattr(self, "prev_btn"):
             self.prev_btn.setVisible(False)
-        if hasattr(self, 'next_btn'):
+        if hasattr(self, "next_btn"):
             self.next_btn.setVisible(False)
 
     def _get_project_subdir(self, subdir: str) -> str:
@@ -556,7 +608,12 @@ class TestWidget(QWidget):
                 start_dir = str(models_dir)
             elif runs_dir.is_dir():
                 start_dir = str(runs_dir)
-        path, _ = QFileDialog.getOpenFileName(self, "选择模型文件", start_dir, "模型文件 (*.pt *.onnx *.torchscript *.xml *.engine);;PyTorch (*.pt);;ONNX (*.onnx);;TorchScript (*.torchscript);;OpenVINO (*.xml);;TensorRT (*.engine);;所有文件 (*)")
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择模型文件",
+            start_dir,
+            "模型文件 (*.pt *.onnx *.torchscript *.xml *.engine);;PyTorch (*.pt);;ONNX (*.onnx);;TorchScript (*.torchscript);;OpenVINO (*.xml);;TensorRT (*.engine);;所有文件 (*)",
+        )
         if path:
             self.model_path_edit.setText(path)
 
@@ -574,6 +631,7 @@ class TestWidget(QWidget):
         self.predictor.session.set_state(state, self.device_combo.currentData() or "")
         text = self._STATE_TEXTS.get(state, state)
         self.model_state_label.setText(f"状态: {text}")
+
     def _check_model_busy(self) -> bool:
         """检查是否有模型任务正在运行，弹窗提示并返回 True。"""
         state_labels = {
@@ -613,14 +671,17 @@ class TestWidget(QWidget):
             if not task:
                 items = ["detect", "segment", "pose", "obb", "classify"]
                 item, ok = QInputDialog.getItem(
-                    self, "选择任务类型",
+                    self,
+                    "选择任务类型",
                     "无法自动推断 ONNX 模型的任务类型，请选择：\n\n"
                     "• detect — 目标检测\n"
                     "• segment — 实例分割\n"
                     "• pose — 关键点检测\n"
                     "• obb — 旋转框检测\n"
                     "• classify — 图像分类",
-                    items, 0, False,
+                    items,
+                    0,
+                    False,
                 )
                 if ok:
                     task = item
@@ -634,7 +695,9 @@ class TestWidget(QWidget):
         self._model_load_worker.finished_signal.connect(self._on_model_loaded)
         self._model_load_worker.start()
 
-    def _on_model_loaded(self, success: bool, model_path: str, info: dict) -> None:
+    def _on_model_loaded(
+        self, success: bool, model_path: str, info: dict, error_message: str = ""
+    ) -> None:
         self.load_model_btn.setEnabled(True)
         self.load_model_btn.setText("加载模型")
         self._model_load_worker = None
@@ -644,8 +707,10 @@ class TestWidget(QWidget):
             names = info.get("class_names", [])
             ext = Path(model_path).suffix.lower()
             format_names = {
-                ".pt": "PyTorch", ".onnx": "ONNX",
-                ".torchscript": "TorchScript", ".xml": "OpenVINO",
+                ".pt": "PyTorch",
+                ".onnx": "ONNX",
+                ".torchscript": "TorchScript",
+                ".xml": "OpenVINO",
                 ".engine": "TensorRT",
             }
             model_format = format_names.get(ext, ext)
@@ -657,12 +722,18 @@ class TestWidget(QWidget):
             self.model_loaded.emit(self.predictor.session)
             QMessageBox.information(self, "成功", msg)
         else:
-            QMessageBox.critical(self, "错误", "模型加载失败，请检查文件路径和格式")
+            self._show_model_load_error(error_message)
+
+    def _show_model_load_error(self, error_message: str = "") -> None:
+        detail = error_message or self.predictor.get_last_load_error() or "未获取到底层错误信息。"
+        QMessageBox.critical(self, "模型加载失败", f"模型加载失败：\n{detail}")
 
     def _on_select_image(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择图片", self._get_project_subdir("images"),
-            "图片文件 (*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp)"
+            self,
+            "选择图片",
+            self._get_project_subdir("images"),
+            "图片文件 (*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp)",
         )
         if not path:
             return
@@ -676,7 +747,9 @@ class TestWidget(QWidget):
         if self.predictor.model is None:
             QMessageBox.warning(self, "提示", "请先加载模型")
             return
-        dir_path = QFileDialog.getExistingDirectory(self, "选择图片目录", self._get_project_subdir("images"))
+        dir_path = QFileDialog.getExistingDirectory(
+            self, "选择图片目录", self._get_project_subdir("images")
+        )
         if not dir_path:
             return
         extensions = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
@@ -720,14 +793,22 @@ class TestWidget(QWidget):
         self._set_model_state(self.STATE_PREDICTING)
         adv_params = self._get_advanced_params()
         self._image_predict_worker = _ImagePredictWorker(
-            self.predictor, path, self.conf_spin.value(), self.iou_spin.value(),
-            imgsz=adv_params["imgsz"], device=adv_params["device"], max_det=adv_params["max_det"]
+            self.predictor,
+            path,
+            self.conf_spin.value(),
+            self.iou_spin.value(),
+            imgsz=adv_params["imgsz"],
+            device=adv_params["device"],
+            max_det=adv_params["max_det"],
         )
         self._image_predict_worker.done_signal.connect(self._on_image_predict_done)
         self._image_predict_worker.error_signal.connect(self._on_image_predict_error)
+        self._image_predict_worker.stop_status_signal.connect(self._on_stop_status)
         self._image_predict_worker.start()
         self._image_predict_worker.finished.connect(self._image_predict_worker.deleteLater)
-        self._image_predict_worker.finished.connect(lambda: setattr(self, '_image_predict_worker', None))
+        self._image_predict_worker.finished.connect(
+            lambda: setattr(self, "_image_predict_worker", None)
+        )
 
     def _on_image_predict_done(self, annotated: np.ndarray, results: object) -> None:
         self.image_btn.setEnabled(True)
@@ -762,8 +843,10 @@ class TestWidget(QWidget):
             QMessageBox.warning(self, "警告", "请先加载模型")
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择视频", self._get_project_subdir("images"),
-            "视频文件 (*.mp4 *.avi *.mkv *.mov *.wmv *.flv)"
+            self,
+            "选择视频",
+            self._get_project_subdir("images"),
+            "视频文件 (*.mp4 *.avi *.mkv *.mov *.wmv *.flv)",
         )
         if not path:
             return
@@ -803,6 +886,7 @@ class TestWidget(QWidget):
             worker.stop()
         else:
             worker.deleteLater()
+
     def _start_capture(self, source: Union[str, int]) -> None:
         if self._check_model_busy():
             return
@@ -830,7 +914,9 @@ class TestWidget(QWidget):
         if not RealSenseCamera.is_available():
             self.rs_device_combo.addItem("未安装 pyrealsense2")
             self.rs_camera_btn.setEnabled(False)
-            QMessageBox.warning(self, "提示", "未检测到 pyrealsense2 库，请先安装:\npip install pyrealsense2")
+            QMessageBox.warning(
+                self, "提示", "未检测到 pyrealsense2 库，请先安装:\npip install pyrealsense2"
+            )
             return
         devices = RealSenseCamera.list_devices()
         if not devices:
@@ -927,8 +1013,12 @@ class TestWidget(QWidget):
                 if not worker.is_busy:
                     adv_params = self._get_advanced_params()
                     worker.submit(
-                        frame, self.conf_spin.value(), self.iou_spin.value(),
-                        imgsz=adv_params["imgsz"], device=adv_params["device"], max_det=adv_params["max_det"]
+                        frame,
+                        self.conf_spin.value(),
+                        self.iou_spin.value(),
+                        imgsz=adv_params["imgsz"],
+                        device=adv_params["device"],
+                        max_det=adv_params["max_det"],
                     )
         else:
             if worker.is_busy:
@@ -936,8 +1026,12 @@ class TestWidget(QWidget):
             else:
                 adv_params = self._get_advanced_params()
                 worker.submit(
-                    frame, self.conf_spin.value(), self.iou_spin.value(),
-                    imgsz=adv_params["imgsz"], device=adv_params["device"], max_det=adv_params["max_det"]
+                    frame,
+                    self.conf_spin.value(),
+                    self.iou_spin.value(),
+                    imgsz=adv_params["imgsz"],
+                    device=adv_params["device"],
+                    max_det=adv_params["max_det"],
                 )
 
     def _on_stop(self) -> None:
@@ -978,17 +1072,22 @@ class TestWidget(QWidget):
             if worker is not None:
                 worker.request_stop()
 
+    def _on_stop_status(self, message: str) -> None:
+        """Show that a blocking model operation is still finishing after cancellation."""
+        self.model_state_label.setText(f"状态: {message}")
+
     def closeEvent(self, event: QCloseEvent) -> None:
         self.request_stop_background_workers()
         if self.has_running_background_workers():
             QMessageBox.warning(
                 self,
-                "Task running",
-                "Model task is still stopping. Wait for it to finish before closing the app.",
+                "任务仍在停止",
+                "已请求停止；当前验证、导出或单图推理无法立即取消，将在本阶段完成后停止。",
             )
             event.ignore()
             return
         super().closeEvent(event)
+
     def _on_validate(self) -> None:
         if self.predictor.model is None:
             QMessageBox.warning(self, "警告", "请先加载模型")
@@ -1001,7 +1100,12 @@ class TestWidget(QWidget):
             if data_yaml.exists():
                 data_path = str(data_yaml)
         if not data_path:
-            data_path, _ = QFileDialog.getOpenFileName(self, "选择数据集配置文件", self._get_project_subdir("datasets"), "YAML (*.yaml *.yml)")
+            data_path, _ = QFileDialog.getOpenFileName(
+                self,
+                "选择数据集配置文件",
+                self._get_project_subdir("datasets"),
+                "YAML (*.yaml *.yml)",
+            )
         if not data_path:
             return
         self.validate_btn.setEnabled(False)
@@ -1010,7 +1114,8 @@ class TestWidget(QWidget):
         self._validate_worker = _ValidateWorker(self.predictor, data_path)
         self._validate_worker.done_signal.connect(self._on_validate_done)
         self._validate_worker.error_signal.connect(self._on_validate_error)
-        self._validate_worker.finished.connect(lambda: setattr(self, '_validate_worker', None))
+        self._validate_worker.stop_status_signal.connect(self._on_stop_status)
+        self._validate_worker.finished.connect(lambda: setattr(self, "_validate_worker", None))
         self._validate_worker.start()
         self._validate_worker.finished.connect(self._validate_worker.deleteLater)
 
@@ -1031,24 +1136,34 @@ class TestWidget(QWidget):
             # 根据任务类型显示对应指标
             if task == "detect":
                 self.val_map50_label.setText(f"mAP50 (box): {metrics.get('map50', 0.0):.4f}")
-                self.val_map50_95_label.setText(f"mAP50-95 (box): {metrics.get('map50_95', 0.0):.4f}")
+                self.val_map50_95_label.setText(
+                    f"mAP50-95 (box): {metrics.get('map50_95', 0.0):.4f}"
+                )
                 self.val_map50_label.setVisible(True)
                 self.val_map50_95_label.setVisible(True)
             elif task == "segment":
                 self.val_map50_label.setText(f"mAP50 (mask): {metrics.get('map50', 0.0):.4f}")
-                self.val_map50_95_label.setText(f"mAP50-95 (mask): {metrics.get('map50_95', 0.0):.4f}")
+                self.val_map50_95_label.setText(
+                    f"mAP50-95 (mask): {metrics.get('map50_95', 0.0):.4f}"
+                )
                 self.val_map50_label.setVisible(True)
                 self.val_map50_95_label.setVisible(True)
                 # 可选显示 box 指标
                 if "box_map50" in metrics:
-                    self.val_box_map50_label.setText(f"mAP50 (box): {metrics.get('box_map50', 0.0):.4f}")
+                    self.val_box_map50_label.setText(
+                        f"mAP50 (box): {metrics.get('box_map50', 0.0):.4f}"
+                    )
                     self.val_box_map50_label.setVisible(True)
                 if "box_map50_95" in metrics:
-                    self.val_box_map50_95_label.setText(f"mAP50-95 (box): {metrics.get('box_map50_95', 0.0):.4f}")
+                    self.val_box_map50_95_label.setText(
+                        f"mAP50-95 (box): {metrics.get('box_map50_95', 0.0):.4f}"
+                    )
                     self.val_box_map50_95_label.setVisible(True)
             elif task == "pose":
                 self.val_map50_label.setText(f"mAP50 (pose): {metrics.get('map50', 0.0):.4f}")
-                self.val_map50_95_label.setText(f"mAP50-95 (pose): {metrics.get('map50_95', 0.0):.4f}")
+                self.val_map50_95_label.setText(
+                    f"mAP50-95 (pose): {metrics.get('map50_95', 0.0):.4f}"
+                )
                 self.val_map50_label.setVisible(True)
                 self.val_map50_95_label.setVisible(True)
             elif task == "classify":
@@ -1096,20 +1211,22 @@ class TestWidget(QWidget):
         self._export_worker = _ExportWorker(self.predictor, fmt, output_dir, **kwargs)
         self._export_worker.done_signal.connect(self._on_export_done)
         self._export_worker.error_signal.connect(self._on_export_error)
+        self._export_worker.stop_status_signal.connect(self._on_stop_status)
         self._export_worker.start()
         self._export_worker.finished.connect(self._export_worker.deleteLater)
-        self._export_worker.finished.connect(lambda: setattr(self, '_export_worker', None))
+        self._export_worker.finished.connect(lambda: setattr(self, "_export_worker", None))
 
     def _on_export_done(self, exported_path: str, success: bool, error_msg: str) -> None:
         self._set_model_state(self.STATE_IDLE)
-        dlg = getattr(self, '_export_dialog', None)
+        dlg = getattr(self, "_export_dialog", None)
         if dlg is not None:
             dlg.accept()
         if exported_path:
             task = self.predictor.get_model_info().get("task", "")
             if success:
                 reply = QMessageBox.question(
-                    self, "导出成功",
+                    self,
+                    "导出成功",
                     f"模型已导出至:\n{exported_path}\n\n是否加载导出模型进行测试？",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.Yes,
@@ -1130,11 +1247,12 @@ class TestWidget(QWidget):
                         self.model_loaded.emit(self.predictor.session)
                         QMessageBox.information(self, "成功", msg)
                     else:
-                        QMessageBox.critical(self, "错误", "模型加载失败，请检查文件路径和格式")
+                        self._show_model_load_error()
             else:
                 # Export succeeded but verification failed
                 reply = QMessageBox.question(
-                    self, "导出成功但验证失败",
+                    self,
+                    "导出成功但验证失败",
                     f"模型已导出至:\n{exported_path}\n\n验证失败: {error_msg}\n\n"
                     f"导出的模型文件可能无法正常推理，是否仍要加载测试？",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -1156,13 +1274,13 @@ class TestWidget(QWidget):
                         self.model_loaded.emit(self.predictor.session)
                         QMessageBox.information(self, "成功", msg)
                     else:
-                        QMessageBox.critical(self, "错误", "模型加载失败，请检查文件路径和格式")
+                        self._show_model_load_error()
         else:
             QMessageBox.critical(self, "错误", "模型导出失败")
 
     def _on_export_error(self, msg: str) -> None:
         self._set_model_state(self.STATE_IDLE)
-        dlg = getattr(self, '_export_dialog', None)
+        dlg = getattr(self, "_export_dialog", None)
         if dlg is not None:
             dlg._confirm_btn.setEnabled(True)
             dlg._confirm_btn.setText("确认导出")
