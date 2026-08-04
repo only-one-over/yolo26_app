@@ -1,40 +1,10 @@
-import os
-import time
-from pathlib import Path
-from typing import List, Optional, Union
+from typing import Optional
 
-import cv2
 import numpy as np
-from PyQt6.QtCore import QMutex, QObject, QThread, QWaitCondition, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QImage, QPixmap, QCloseEvent
-from PyQt6.QtWidgets import (
-    QCheckBox,
-    QComboBox,
-    QDoubleSpinBox,
-    QFileDialog,
-    QFormLayout,
-    QFrame,
-    QGroupBox,
-    QHBoxLayout,
-    QInputDialog,
-    QLabel,
-    QLineEdit,
-    QMessageBox,
-    QPushButton,
-    QScrollArea,
-    QSizePolicy,
-    QSpinBox,
-    QSplitter,
-    QVBoxLayout,
-    QWidget,
-)
+from PyQt6.QtCore import QMutex, QObject, QThread, QWaitCondition, pyqtSignal
 
-from yolo26_app.core.config import ProjectConfig
 from yolo26_app.core.logger import get_logger
 from yolo26_app.core.predictor import YOLOPredictor
-from yolo26_app.core.realsense_camera import RealSenseCamera
-from yolo26_app.ui import styles
-from yolo26_app.ui.export_dialog import ExportDialog
 
 logger = get_logger(__name__)
 

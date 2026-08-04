@@ -5,7 +5,7 @@ from typing import List, Optional, Union
 
 import cv2
 import numpy as np
-from PyQt6.QtCore import QMutex, QObject, QThread, QWaitCondition, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QImage, QPixmap, QCloseEvent
 from PyQt6.QtWidgets import (
     QCheckBox,
