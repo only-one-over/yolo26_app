@@ -4,7 +4,7 @@
 
 **An all-in-one desktop app for annotation, training, and inference based on Ultralytics YOLO26**
 
-[![Python](https://img.shields.io/badge/Python-3.9+-blue.svg)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/Python-3.10--3.12-blue.svg)](https://www.python.org/)
 [![PyQt6](https://img.shields.io/badge/PyQt6-6.0+-green.svg)](https://www.riverbankcomputing.com/software/pyqt/)
 [![Ultralytics](https://img.shields.io/badge/Ultralytics-YOLO26-orange.svg)](https://github.com/ultralytics/ultralytics)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -214,10 +214,12 @@ The training interface has a built-in training curve visualization panel — no 
 
 ### Requirements
 
-- Python 3.9+
-- NVIDIA GPU (recommended, CPU works but slower)
+- Python 3.10-3.12
+- NVIDIA GPU is optional; CPU mode is supported but slower.
 
 ### Installation
+
+The repository provides one deterministic installer for a source checkout and a separate portable archive for Windows users.
 
 **1. Clone Repository**
 
@@ -226,98 +228,69 @@ git clone https://github.com/only-one-over/yolo26_app.git
 cd yolo26_app
 ```
 
-**2. Create Virtual Environment (Recommended)**
+**2. Windows one-click installation (recommended)**
 
-> 💡 **Recommended**: Use a virtual environment to isolate project dependencies and avoid polluting your system Python.
+```bat
+install.bat --profile auto
+```
 
-**Option A: Python venv (Standard Python)**
+`auto` selects the tested CUDA 12.1 profile only when `nvidia-smi` is usable; otherwise it selects the CPU profile. The installer creates `venv`, installs the locked profile, runs `pip check`, and creates a `YOLO26 App` desktop shortcut.
+
+Useful options:
+
+```bat
+install.bat --profile cpu
+install.bat --profile cuda --with-sam --with-dino --with-realsense
+install.bat --dry-run
+```
+
+**3. Manual installation**
 
 ```bash
-# Create virtual environment
 python -m venv venv
+```
 
-# Activate virtual environment
-# Windows:
-venv\Scripts\activate
-# Linux / macOS:
+Windows CPU:
+
+```bat
+venv\Scripts\python.exe -m pip install -r requirements-lock-cpu.txt
+venv\Scripts\python.exe -m pip install --no-deps .
+```
+
+CUDA 12.1:
+
+```bat
+venv\Scripts\python.exe -m pip install -r requirements-lock-cuda-cu121.txt
+venv\Scripts\python.exe -m pip install --no-deps .
+```
+
+Linux/macOS CPU:
+
+```bash
 source venv/bin/activate
+python -m pip install -r requirements-lock-cpu.txt
+python -m pip install --no-deps .
 ```
 
-**Option B: Anaconda / Miniconda**
+Use `python -m pip`, not a bare `pip`, so the selected virtual environment is used. The `requirements-lock.txt` file is kept as a CPU compatibility entry point.
 
-```bash
-# Create virtual environment (Python 3.10 recommended)
-conda create -n yolo26 python=3.10 -y
+**4. Optional integrations**
 
-# Activate virtual environment
-conda activate yolo26
+For a source installation, add the integrations you need:
+
+```bat
+install.bat --profile cuda --with-sam --with-dino --with-realsense --with-tensorrt
 ```
 
-**3. Install Dependencies**
+PyPI users can install `yolo26-app[onnx]` for CPU ONNX Runtime or `yolo26-app[onnx-gpu]` for GPU ONNX Runtime. SAM2, Grounding DINO, RealSense, and TensorRT remain optional.
 
-**Option A: Basic Install (Recommended for Beginners)**
-
-```bash
-pip install -r requirements.txt
-```
-
-**Option B: Locked Version Install (Recommended for Production, Versions Verified Compatible)**
-
-```bash
-# Install PyTorch first (choose based on your CUDA version, see below)
-pip install torch==2.3.1 torchvision==0.18.1 --index-url https://download.pytorch.org/whl/cu121
-# Then install the rest of the locked dependencies
-pip install -r requirements-lock.txt
-```
-
-Locked version combination: Python 3.10 + PyTorch 2.3.1 + CUDA 12.1 + Ultralytics 8.3.20 + TensorRT 10.2.0 + PyQt6 6.7.1 + OpenCV 4.10.0.84 + ONNX Runtime 1.18.1.
-
-**4. Install PyTorch (GPU Support)**
-
-> ⚠️ **Important**: Do NOT use `pip install torch` — it installs the CPU-only version!
-
-Check your CUDA version:
-```bash
-nvidia-smi
-```
-
-Then install the matching version:
-
-```bash
-# CUDA 12.1
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-
-# CUDA 11.8
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu118
-
-# CUDA 12.4
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
-```
-
-**5. Optional Dependencies**
-
-```bash
-# Intel RealSense depth camera support
-pip install -e ".[realsense]"
-
-# SAM 2 segmentation support
-pip install -e ".[sam]"
-
-# Grounding DINO support
-pip install -e ".[dino]"
-
-# TensorRT ultra-fast GPU inference (requires Ultralytics ≥ 8.3.0)
-pip install -e ".[tensorrt]"
-
-# All optional dependencies
-pip install -e ".[all]"
-```
-
-**6. Launch App**
+**5. Launch App**
 
 ```bash
 python main.py
 ```
+
+Windows portable archives can be downloaded from [GitHub Releases](https://github.com/only-one-over/yolo26_app/releases). Extract the complete directory before starting the matching EXE; the archive does not create a desktop shortcut automatically.
 
 ### Verify GPU
 
@@ -597,7 +570,7 @@ TestWidget._on_timer_timeout (video stream)
 
 | Tech | Version | Purpose |
 |------|---------|---------|
-| Python | 3.9+ | Programming language |
+| Python | 3.10-3.12 | Programming language |
 | PyQt6 | 6.0+ | GUI framework |
 | Ultralytics | 8.0+ | YOLO framework |
 | PyTorch | — | Deep learning |

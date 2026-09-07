@@ -4,7 +4,7 @@
 
 基于 Ultralytics YOLO 的桌面端标注、训练和推理应用，支持 YOLO26 与 YOLOv8。
 
-[![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/Python-3.10--3.12-blue.svg)](https://www.python.org/)
 [![PyQt6](https://img.shields.io/badge/PyQt6-6.0+-green.svg)](https://www.riverbankcomputing.com/software/pyqt/)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -16,15 +16,27 @@
 
 ### Windows 一键安装
 
-准备 Python 3.10 及以上版本后，克隆项目并运行安装脚本：
+要求 Python 3.10-3.12。克隆项目后运行统一安装引导器：
 
 ~~~bat
 git clone https://github.com/only-one-over/yolo26_app.git
 cd yolo26_app
-install.bat
+install.bat --profile auto
 ~~~
 
-脚本会创建虚拟环境、安装 PyTorch 与应用依赖，并检查 PyQt6、OpenCV、Ultralytics 和可选 TensorRT 环境。
+`auto` 仅在 `nvidia-smi` 可用时选择 CUDA 12.1 配置，否则选择 CPU 配置；不会根据 CUDA 字符串安装未经测试的 PyTorch 版本。安装器会创建 `venv`、使用锁定依赖、执行 `pip check`，并在 Windows 上创建“YOLO26 App”桌面快捷方式。
+
+可用选项：
+
+~~~bat
+install.bat --profile cpu
+install.bat --profile cuda --with-sam --with-dino --with-realsense
+install.bat --dry-run
+~~~
+
+### Windows 便携包
+
+普通用户也可以从 [GitHub Releases](https://github.com/only-one-over/yolo26_app/releases) 下载 CPU 或 CUDA 便携包。完整解压后启动对应的 EXE；便携包默认不会自动创建快捷方式，可右键 EXE 选择“发送到 -> 桌面快捷方式”。不要单独移动 EXE 文件。
 
 ### 手动安装
 
@@ -37,15 +49,16 @@ python -m venv venv
 Windows：
 
 ~~~bat
-venv\Scripts\activate
-pip install -e .
+venv\Scripts\python.exe -m pip install -r requirements-lock-cpu.txt
+venv\Scripts\python.exe -m pip install --no-deps .
 ~~~
 
 Linux 或 macOS：
 
 ~~~bash
 source venv/bin/activate
-pip install -e .
+python -m pip install -r requirements-lock-cpu.txt
+python -m pip install --no-deps .
 ~~~
 
 GPU、SAM2、Grounding DINO、RealSense 与 TensorRT 的安装方式见[环境与模型](docs/environment-and-models.md)。
@@ -85,11 +98,25 @@ yolo26-app
 已发布的 Python 包可在新虚拟环境中安装：
 
 ~~~bash
-python -m pip install yolo26-app
-yolo26-app
+python -m venv .venv
 ~~~
 
-PyPI 包不包含模型权重、CUDA/TensorRT、SAM2、Grounding DINO 或 Windows 便携运行时；这些组件按需安装。普通 Windows 用户可继续从 GitHub Release 下载 CPU 或 CUDA 便携包。
+Windows：
+
+~~~bat
+.venv\Scripts\python.exe -m pip install "yolo26-app[onnx]"
+.venv\Scripts\yolo26-app.exe
+~~~
+
+Linux 或 macOS：
+
+~~~bash
+.venv/bin/python -m pip install "yolo26-app[onnx]"
+.venv/bin/yolo26-app
+~~~
+
+GPU ONNX 推理可将 `[onnx]` 改为 `[onnx-gpu]`；SAM2、Grounding DINO、RealSense 和 TensorRT 也可按需追加对应 extra。PyPI 包不包含模型权重或 Windows 便携运行时。
+
 
 ## 基本使用
 

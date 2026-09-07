@@ -1,29 +1,31 @@
-# ===== 核心依赖(必装) =====
-# 直接 pip install -r requirements.txt 或 pip install -e .
-ultralytics>=8.4.0
-PyQt6>=6.0
-opencv-python>=4.6.0
-numpy>=1.20.0
-pyyaml>=5.3.1
-pyqtgraph>=0.13.0
+# ===== 核心依赖（开发环境） =====
+# 普通用户请优先使用 install.bat / install.sh；它们会安装对应的
+# CPU 或 CUDA 12.1 配置。手动开发安装可使用：
+#   python -m pip install -e ".[dev]"
+ultralytics>=8.4.0,<8.5
+PyQt6>=6.7,<7
+opencv-python>=4.10,<5
+numpy>=1.26,<2
+pyyaml>=6,<7
+pyqtgraph>=0.13,<1
+onnx>=1.22,<2
+Pillow>=12.3,<13
 
-# ===== 可选依赖(按需安装) =====
-# SAM 2 交互式分割标注:
-#   pip install -e ".[sam]"
-#
-# Grounding DINO 文本驱动零样本检测:
-#   pip install -e ".[dino]"
-#
-# Intel RealSense 深度相机:
-#   pip install -e ".[realsense]"
-#
-# TensorRT 极速 GPU 推理(需 Ultralytics ≥ 8.4.0 配合 TensorRT 10.x):
-#   pip install -e ".[tensorrt]"
-#
-# 全部可选依赖:
-#   pip install -e ".[all]"
+# ===== 可选依赖（按需安装） =====
+# SAM 2 交互式分割标注：
+#   python -m pip install -e ".[sam]"
+# Grounding DINO 文本驱动零样本检测：
+#   python -m pip install -e ".[dino]"
+# Intel RealSense 深度相机：
+#   python -m pip install -e ".[realsense]"
+# TensorRT 极速 GPU 推理：
+#   python -m pip install -e ".[tensorrt]"
+# 全部可选依赖：
+#   python -m pip install -e ".[all]"
 
-# ===== 锁定版依赖(推荐生产环境) =====
-# 若需要一套经过完整测试的稳定版本组合,改用:
-#   pip install -r requirements-lock.txt
-# 含 PyTorch 2.3.1 + CUDA 12.1 + Ultralytics 8.4.0 + TensorRT 10.2.0 等锁定版本
+# ===== 锁定版依赖（推荐生产环境） =====
+# CPU：
+#   python -m pip install -r requirements-lock-cpu.txt
+# NVIDIA CUDA 12.1：
+#   python -m pip install -r requirements-lock-cuda-cu121.txt
+# requirements-lock.txt 是兼容入口，默认指向 CPU 配置。

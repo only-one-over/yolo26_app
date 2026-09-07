@@ -1,0 +1,10 @@
+# Shared direct runtime pins for the tested Python 3.10-3.12 environment.
+# Install one of the profile files instead of this file directly.
+ultralytics==8.4.0
+PyQt6==6.7.1
+opencv-python==4.10.0.84
+numpy==1.26.4
+pyyaml==6.0.1
+pyqtgraph==0.13.7
+onnx==1.22.0
+Pillow==12.3.0

@@ -1,0 +1,7 @@
+# CPU profile. The local-version suffix prevents pip from selecting a CUDA or
+# PyPI build when both indexes are available.
+-r requirements-lock-base.txt
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.3.1+cpu
+torchvision==0.18.1+cpu
+onnxruntime==1.18.1

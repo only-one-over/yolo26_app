@@ -106,7 +106,10 @@ ultralytics-main/
 ├── main.py                      # 应用入口
 ├── pyproject.toml               # 项目元数据与依赖声明
 ├── requirements.txt             # 核心依赖（pip install -r）
-├── requirements-lock.txt        # 锁定版依赖（生产环境推荐）
+├── requirements-lock-base.txt   # 核心运行时锁定依赖
+├── requirements-lock-cpu.txt    # CPU 配置锁定依赖
+├── requirements-lock-cuda-cu121.txt # CUDA 12.1 配置锁定依赖
+├── requirements-lock.txt        # CPU 兼容入口
 ├── install.bat                  # Windows 一键安装脚本
 ├── install.sh                   # Linux/macOS 一键安装脚本
 ├── README.md                    # 中文文档
@@ -662,11 +665,11 @@ def detect_gpu_subprocess(timeout: float = 10.0) -> Tuple[str, str]
 
 | 可选组 | 包 | 用途 | 安装命令 |
 |--------|----|------|----------|
-| `sam` | `sam2` | SAM2 交互式分割标注 | `pip install -e ".[sam]"` |
-| `dino` | `groundingdino-pip` | Grounding DINO 零样本检测 | `pip install -e ".[dino]"` |
-| `realsense` | `pyrealsense2>=2.50.0` | Intel RealSense 深度相机 | `pip install -e ".[realsense]"` |
-| `tensorrt` | `tensorrt>=8.6` | TensorRT 极速 GPU 推理 | `pip install -e ".[tensorrt]"` |
-| `all` | 以上全部 | 全部可选依赖 | `pip install -e ".[all]"` |
+| `sam` | `sam2` | SAM2 交互式分割标注 | `python -m pip install -e ".[sam]"` |
+| `dino` | `groundingdino-pip` | Grounding DINO 零样本检测 | `python -m pip install -e ".[dino]"` |
+| `realsense` | `pyrealsense2>=2.50.0` | Intel RealSense 深度相机 | `python -m pip install -e ".[realsense]"` |
+| `tensorrt` | `tensorrt>=8.6,<11` | TensorRT 极速 GPU 推理 | `python -m pip install -e ".[tensorrt]"` |
+| `all` | 以上全部 | 全部可选依赖 | `python -m pip install -e ".[all]"` |
 
 ### 6.3 依赖配置文件
 
@@ -674,13 +677,13 @@ def detect_gpu_subprocess(timeout: float = 10.0) -> Tuple[str, str]
 |------|------|
 | `pyproject.toml` | 项目元数据 + 核心依赖 + 可选依赖组 + 构建系统配置 |
 | `requirements.txt` | pip 直接安装的核心依赖 + 可选依赖安装说明 |
-| `requirements-lock.txt` | 锁定版依赖（PyTorch 2.3.1 + CUDA 12.1 + Ultralytics 8.3.20 + TensorRT 10.2.0） |
+| `requirements-lock-base.txt` / `requirements-lock-cpu.txt` / `requirements-lock-cuda-cu121.txt` | 核心依赖与 CPU/CUDA 12.1 配置锁定；`requirements-lock.txt` 默认指向 CPU |
 
 ### 6.4 版本兼容性说明
 
 - **TensorRT 10.x**：`BuilderFlag` 枚举值改名（`FP16`→`kFP16`），需 Ultralytics ≥ 8.3.0。`predictor.py` 内置兼容补丁。
 - **ONNX Runtime**：`onnxruntime` 与 `onnxruntime-gpu` 不可同时安装。GPU 推理异常时自动回退 CPU。
-- **Python**：支持 3.9 - 3.12。
+- **Python**：支持 3.10 - 3.12。
 
 ---
 
@@ -689,43 +692,34 @@ def detect_gpu_subprocess(timeout: float = 10.0) -> Tuple[str, str]
 ### 7.1 环境准备
 
 **前置要求**：
-- Python 3.9+
+- Python 3.10-3.12
 - （可选）NVIDIA GPU + CUDA 驱动
 
 ### 7.2 一键安装
 
 **Windows**：
 ```bat
-install.bat
+install.bat --profile auto
 ```
-脚本自动完成：创建虚拟环境 → 检测 CUDA 版本 → 选择 PyTorch 索引 → 安装 PyTorch → 安装核心依赖 → 询问可选依赖 → 环境自检 → 排障提示
+`auto` 在 `nvidia-smi` 可用时选择 CUDA 12.1，否则选择 CPU；安装器会创建虚拟环境、安装锁定依赖、运行 `pip check` 并创建桌面快捷方式。
 
 **Linux/macOS**：
 ```bash
 chmod +x install.sh
-./install.sh
+./install.sh --profile cpu
 ```
 
 ### 7.3 手动安装
 
 ```bash
-# 1. 创建虚拟环境
 python -m venv venv
-source venv/bin/activate        # Linux/macOS
-venv\Scripts\activate.bat       # Windows
-
-# 2. 安装 PyTorch（根据 CUDA 版本选择索引）
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124  # CUDA 12.4
-# 或 CPU 版本:
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-
-# 3. 安装项目核心依赖
-pip install -e .
-# 或: pip install -r requirements.txt
-
-# 4. （可选）安装可选依赖
-pip install -e ".[sam,dino,realsense,tensorrt]"
+# Windows CPU
+venv\Scripts\python.exe -m pip install -r requirements-lock-cpu.txt
+venv\Scripts\python.exe -m pip install --no-deps .
+# CUDA 12.1 使用 requirements-lock-cuda-cu121.txt
 ```
+
+可选组件通过 `install.bat --with-sam --with-dino --with-realsense --with-tensorrt` 或对应的 `python -m pip install -e ".[extra]"` 安装。
 
 ### 7.4 启动应用
 

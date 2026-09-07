@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "yolo26-app"
-version = "1.0.3"
+version = "1.0.4"
 description = "Ultralytics YOLO Desktop App - Annotation, Training, and Inference (YOLO26 / YOLOv8)"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.13"
 license = "MIT"
 license-files = ["LICENSE"]
 keywords = ["yolo", "yolo26", "yolov8", "object-detection", "pyqt6", "desktop-app"]
@@ -26,14 +26,14 @@ classifiers = [
 ]
 
 dependencies = [
-    "ultralytics>=8.4.0",
-    "PyQt6>=6.0",
-    "opencv-python>=4.6.0",
-    "numpy>=1.20.0",
-    "onnx>=1.22.0",
-    "Pillow>=12.3.0",
-    "pyyaml>=5.3.1",
-    "pyqtgraph>=0.13.0",
+    "ultralytics>=8.4.0,<8.5",
+    "PyQt6>=6.7,<7",
+    "opencv-python>=4.10,<5",
+    "numpy>=1.26,<2",
+    "onnx>=1.22,<2",
+    "Pillow>=12.3,<13",
+    "pyyaml>=6,<7",
+    "pyqtgraph>=0.13,<1",
 ]
 
 [project.gui-scripts]
@@ -57,8 +57,10 @@ sam = ["sam2"]
 dino = ["groundingdino-pip"]
 realsense = ["pyrealsense2>=2.50.0"]
 # TensorRT 10.x 需 Ultralytics ≥ 8.3.0(BuilderFlag.FP16 已改名 kFP16)
-tensorrt = ["tensorrt>=8.6"]
-all = ["sam2", "groundingdino-pip", "pyrealsense2>=2.50.0", "tensorrt>=8.6"]
+tensorrt = ["tensorrt>=8.6,<11"]
+all = ["sam2", "groundingdino-pip", "pyrealsense2>=2.50.0", "tensorrt>=8.6,<11"]
+onnx = ["onnxruntime>=1.18,<2"]
+onnx-gpu = ["onnxruntime-gpu>=1.18,<2"]
 
 [tool.setuptools.packages.find]
 where = ["code"]
@@ -114,4 +116,3 @@ check_untyped_defs = true
 warn_unused_configs = true
 warn_unused_ignores = true
 no_implicit_optional = true
-
