@@ -34,6 +34,30 @@ install.bat --profile cuda --with-sam --with-dino --with-realsense
 install.bat --dry-run
 ~~~
 
+### Conda 环境安装
+
+如果已经安装 Anaconda 或 Miniconda，也可以使用 Conda 创建隔离环境；项目运行依赖仍通过锁定的 pip 文件安装，以保持 CPU/CUDA 版本组合一致。
+
+CPU 环境：
+
+~~~bash
+conda create -n yolo26-app python=3.10 -y
+conda activate yolo26-app
+python -m pip install -r requirements-lock-cpu.txt
+python -m pip install --no-deps .
+~~~
+
+NVIDIA CUDA 12.1 环境：
+
+~~~bash
+conda create -n yolo26-app python=3.10 -y
+conda activate yolo26-app
+python -m pip install -r requirements-lock-cuda-cu121.txt
+python -m pip install --no-deps .
+~~~
+
+安装完成后运行 `python main.py`；Windows 也可以运行 `python -m pip install --no-deps .` 生成的 `yolo26-app` 图形启动命令。不要在同一个 Conda 环境中同时安装 `onnxruntime` 和 `onnxruntime-gpu`。
+
 ### Windows 便携包
 
 普通用户也可以从 [GitHub Releases](https://github.com/only-one-over/yolo26_app/releases) 下载 CPU 或 CUDA 便携包。完整解压后启动对应的 EXE；便携包默认不会自动创建快捷方式，可右键 EXE 选择“发送到 -> 桌面快捷方式”。不要单独移动 EXE 文件。

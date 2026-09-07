@@ -1,3 +1,4 @@
+import multiprocessing
 import sys
 from pathlib import Path
 
@@ -8,4 +9,6 @@ from yolo26_app.app import main
 
 
 if __name__ == "__main__":
+    # Required for Windows PyInstaller builds: GPU detection uses multiprocessing.
+    multiprocessing.freeze_support()
     sys.exit(main())
