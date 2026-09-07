@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "code"))
 try:
     from PyQt6.QtCore import QPointF, QRectF
     from PyQt6.QtGui import QPolygonF
-except ImportError as exc:
+except ImportError:
     pytest.skip("PyQt6 is required for annotation canvas tests", allow_module_level=True)
 
 from yolo26_app.core.annotation_canvas import AnnotationItem, _clone_annotation
