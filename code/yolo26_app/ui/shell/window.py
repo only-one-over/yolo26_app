@@ -28,8 +28,9 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QComboBox,
     QInputDialog,
+    QToolButton,
 )
-from PyQt6.QtCore import Qt, QTimer, QPoint
+from PyQt6.QtCore import Qt, QTimer, QPoint, QSize
 from PyQt6.QtGui import QAction, QCloseEvent, QIcon, QGuiApplication
 
 from yolo26_app.core.config import ProjectConfig
@@ -149,10 +150,9 @@ class MainWindow(QMainWindow):
 
     def _load_nav_icon(self, name: str) -> QIcon:
         """Load a navigation icon from the icons directory."""
-        import os
-        icon_path = os.path.join(os.path.dirname(__file__), "icons", f"{name}.svg")
-        if os.path.exists(icon_path):
-            return QIcon(icon_path)
+        icon_path = Path(__file__).resolve().parent.parent / "icons" / f"{name}.svg"
+        if icon_path.exists():
+            return QIcon(str(icon_path))
         return QIcon()
 
     def _init_ui(self) -> None:
@@ -179,14 +179,14 @@ class MainWindow(QMainWindow):
         )
         toolbar_layout.addWidget(self.workspace_combo)
 
-        self._new_btn = QPushButton()
+        self._new_btn = QPushButton("新建")
         self._new_btn.setObjectName("iconButton")
         self._new_btn.setIcon(self._load_nav_icon("action-new"))
         self._new_btn.setToolTip("新建")
         self._new_btn.setFixedWidth(80)
         toolbar_layout.addWidget(self._new_btn)
 
-        self._refresh_btn = QPushButton()
+        self._refresh_btn = QPushButton("刷新")
         self._refresh_btn.setObjectName("iconButton")
         self._refresh_btn.setIcon(self._load_nav_icon("action-refresh"))
         self._refresh_btn.setToolTip("刷新")
@@ -201,37 +201,41 @@ class MainWindow(QMainWindow):
 
         self._sidebar = QFrame()
         self._sidebar.setObjectName("sidebar")
-        self._sidebar.setFixedWidth(64)
+        self._sidebar.setFixedWidth(80)
         sidebar_layout = QVBoxLayout(self._sidebar)
         sidebar_layout.setContentsMargins(8, 8, 8, 8)
         sidebar_layout.setSpacing(8)
 
-        self.nav_buttons: List[QPushButton] = []
+        self.nav_buttons: List[QToolButton] = []
         nav_items: List[Tuple[str, str, int]] = [
             ("nav-annotate", "标注", 0),
             ("nav-train", "训练", 1),
             ("nav-test", "测试", 2),
         ]
 
-        for icon_name, tooltip, index in nav_items:
-            btn = QPushButton()
+        for icon_name, label, index in nav_items:
+            btn = QToolButton()
+            btn.setText(label)
             btn.setObjectName("navButton")
             btn.setIcon(self._load_nav_icon(icon_name))
-            btn.setToolTip(tooltip)
+            btn.setIconSize(QSize(24, 24))
+            btn.setToolTip(label)
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
             btn.setCheckable(True)
-            btn.setFixedHeight(56)
-            btn.setFixedWidth(48)
+            btn.setFixedSize(64, 64)
             btn.clicked.connect(lambda checked, idx=index: self._switch_page(idx))
             sidebar_layout.addWidget(btn)
             self.nav_buttons.append(btn)
 
         sidebar_layout.addStretch()
-        self._settings_btn = QPushButton()
+        self._settings_btn = QToolButton()
+        self._settings_btn.setText("设置")
         self._settings_btn.setObjectName("navButton")
         self._settings_btn.setIcon(self._load_nav_icon("nav-settings"))
+        self._settings_btn.setIconSize(QSize(24, 24))
         self._settings_btn.setToolTip("设置")
-        self._settings_btn.setFixedHeight(56)
-        self._settings_btn.setFixedWidth(48)
+        self._settings_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        self._settings_btn.setFixedSize(64, 64)
         sidebar_layout.addWidget(self._settings_btn)
         main_layout.addWidget(self._sidebar)
 
@@ -492,7 +496,10 @@ class MainWindow(QMainWindow):
         """检查是否有后台任务正在运行"""
         # 检查训练线程
         if hasattr(self, 'train_widget') and self.train_widget is not None:
-            if self.train_widget._trainer and self.train_widget._trainer.isRunning():
+            if hasattr(self.train_widget, "has_running_background_workers"):
+                if self.train_widget.has_running_background_workers():
+                    return True
+            elif self.train_widget._trainer and self.train_widget._trainer.isRunning():
                 return True
         # 检查摄像头/RealSense
         if hasattr(self, 'test_widget') and self.test_widget is not None:
@@ -518,7 +525,9 @@ class MainWindow(QMainWindow):
     def _stop_all_tasks(self) -> None:
         """Request all background tasks to stop without blocking the UI."""
         if hasattr(self, "train_widget") and self.train_widget is not None:
-            if self.train_widget._trainer and self.train_widget._trainer.isRunning():
+            if hasattr(self.train_widget, "request_stop_background_workers"):
+                self.train_widget.request_stop_background_workers()
+            elif self.train_widget._trainer and self.train_widget._trainer.isRunning():
                 self.train_widget._trainer.stop()
         if hasattr(self, "test_widget") and self.test_widget is not None:
             self.test_widget.request_stop_background_workers()

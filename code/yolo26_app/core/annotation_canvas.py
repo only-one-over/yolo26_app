@@ -1,4 +1,3 @@
-import copy
 import math
 from typing import List, Optional
 
@@ -37,6 +36,18 @@ class AnnotationItem:
     keypoints: List[QPointF] = field(default_factory=list)
     # OBB 旋转角度(弧度),仅 item_type == "obb" 时使用,默认 0.0 向后兼容 rect
     angle: float = 0.0
+
+
+def _clone_annotation(annotation: AnnotationItem) -> AnnotationItem:
+    """Copy annotation data without trying to pickle Qt value types."""
+    return AnnotationItem(
+        class_index=annotation.class_index,
+        rect=QRectF(annotation.rect),
+        polygon=QPolygonF(annotation.polygon),
+        item_type=annotation.item_type,
+        keypoints=[QPointF(point) for point in annotation.keypoints],
+        angle=annotation.angle,
+    )
 
 
 class _SignalHolder(QObject):
@@ -186,13 +197,13 @@ class AnnotationScene(QGraphicsScene):
                         if ann.polygon.count() <= 3:
                             # 顶点数不足,不允许删除
                             return
-                        old_ann = copy.deepcopy(ann)
+                        old_ann = _clone_annotation(ann)
                         new_poly = QPolygonF()
                         for i in range(ann.polygon.count()):
                             if i != vi:
                                 new_poly.append(ann.polygon.at(i))
                         ann.polygon = new_poly
-                        self._undo_stack.append(("modify", ann_index, old_ann, copy.deepcopy(ann)))
+                        self._undo_stack.append(("modify", ann_index, old_ann, _clone_annotation(ann)))
                         self._redo_stack.clear()
                         if len(self._undo_stack) > 50:
                             self._undo_stack.pop(0)
@@ -208,7 +219,7 @@ class AnnotationScene(QGraphicsScene):
                         self._vertex_dragging = True
                         self._dragging_ann_index = h.data(0)
                         self._dragging_vertex_index = h.data(1)
-                        self._pre_drag_ann = copy.deepcopy(self._annotations[self._dragging_ann_index])
+                        self._pre_drag_ann = _clone_annotation(self._annotations[self._dragging_ann_index])
                         return
 
         if self._current_tool == "rect":
@@ -324,7 +335,7 @@ class AnnotationScene(QGraphicsScene):
             self._vertex_dragging = False
             if 0 <= self._dragging_ann_index < len(self._annotations) and self._pre_drag_ann is not None:
                 new_ann = self._annotations[self._dragging_ann_index]
-                self._undo_stack.append(("modify", self._dragging_ann_index, self._pre_drag_ann, copy.deepcopy(new_ann)))
+                self._undo_stack.append(("modify", self._dragging_ann_index, self._pre_drag_ann, _clone_annotation(new_ann)))
                 self._redo_stack.clear()
                 if len(self._undo_stack) > 50:
                     self._undo_stack.pop(0)
@@ -340,9 +351,9 @@ class AnnotationScene(QGraphicsScene):
             if 0 <= self._obb_pending_index < len(self._annotations):
                 ann = self._annotations[self._obb_pending_index]
                 # 用 angle=0 的副本作为 old_ann(创建时的初始状态)
-                old_ann = copy.deepcopy(ann)
+                old_ann = _clone_annotation(ann)
                 old_ann.angle = 0.0
-                self._undo_stack.append(("modify", self._obb_pending_index, old_ann, copy.deepcopy(ann)))
+                self._undo_stack.append(("modify", self._obb_pending_index, old_ann, _clone_annotation(ann)))
                 self._redo_stack.clear()
                 if len(self._undo_stack) > 50:
                     self._undo_stack.pop(0)
@@ -442,14 +453,14 @@ class AnnotationScene(QGraphicsScene):
                         best_dist = dist
                         best_edge_i = i
                 if best_edge_i >= 0:
-                    old_ann = copy.deepcopy(ann)
+                    old_ann = _clone_annotation(ann)
                     new_poly = QPolygonF()
                     for i in range(n):
                         new_poly.append(ann.polygon.at(i))
                         if i == best_edge_i:
                             new_poly.append(pos)
                     ann.polygon = new_poly
-                    self._undo_stack.append(("modify", self._selected_index, old_ann, copy.deepcopy(ann)))
+                    self._undo_stack.append(("modify", self._selected_index, old_ann, _clone_annotation(ann)))
                     self._redo_stack.clear()
                     if len(self._undo_stack) > 50:
                         self._undo_stack.pop(0)

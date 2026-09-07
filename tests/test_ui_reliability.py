@@ -212,6 +212,53 @@ class UiReliabilityTests(unittest.TestCase):
         self.assertEqual(received_sessions, [widget.predictor.session])
         widget.deleteLater()
 
+    def test_validation_dialog_starts_at_dataset_remembered_by_loaded_model(self):
+        widget = inference_ui.TestWidget()
+        widget.predictor.get_training_data_path = MagicMock(return_value="pose-dataset.yaml")
+        widget._project_config = types.SimpleNamespace(project_path="unrelated-project")
+
+        self.assertEqual(widget._validation_dialog_start_path(), "pose-dataset.yaml")
+        widget.deleteLater()
+
+    def test_validation_dialog_falls_back_to_project_datasets_directory(self):
+        widget = inference_ui.TestWidget()
+        widget.predictor.get_training_data_path = MagicMock(return_value="")
+        with tempfile.TemporaryDirectory() as project:
+            datasets = Path(project) / "datasets"
+            datasets.mkdir()
+            widget._project_config = types.SimpleNamespace(project_path=project)
+
+            self.assertEqual(Path(widget._validation_dialog_start_path()), datasets)
+        widget.deleteLater()
+
+    def test_validation_always_asks_user_to_confirm_dataset(self):
+        widget = inference_ui.TestWidget()
+        widget.predictor.model = object()
+        widget.predictor.get_training_data_path = MagicMock(return_value="remembered.yaml")
+
+        with patch.object(
+            QFileDialog, "getOpenFileName", return_value=("selected.yaml", "YAML")
+        ) as choose, patch("yolo26_app.ui.inference_page.widget._ValidateWorker") as worker:
+            widget._on_validate()
+
+        choose.assert_called_once()
+        self.assertEqual(choose.call_args.args[3], "YAML (*.yaml *.yml)")
+        worker.assert_called_once_with(widget.predictor, "selected.yaml")
+        widget._validate_worker = None
+        widget.deleteLater()
+
+    def test_validation_cancel_does_not_start_worker(self):
+        widget = inference_ui.TestWidget()
+        widget.predictor.model = object()
+
+        with patch.object(QFileDialog, "getOpenFileName", return_value=("", "")), patch(
+            "yolo26_app.ui.inference_page.widget._ValidateWorker"
+        ) as worker:
+            widget._on_validate()
+
+        worker.assert_not_called()
+        widget.deleteLater()
+
     def test_model_load_failure_shows_original_error(self):
         widget = inference_ui.TestWidget()
 
@@ -274,6 +321,62 @@ class UiReliabilityTests(unittest.TestCase):
         widget._trainer = None
         widget.deleteLater()
 
+    def test_training_close_event_cancels_model_download(self):
+        widget = training_ui.TrainWidget()
+        worker = MagicMock()
+        worker.isRunning.return_value = True
+        widget._download_worker = worker
+        event = QCloseEvent()
+
+        with patch.object(QMessageBox, "warning") as warning:
+            widget.closeEvent(event)
+
+        worker.stop.assert_called_once_with()
+        warning.assert_called_once()
+        self.assertFalse(event.isAccepted())
+        widget._download_worker = None
+        widget.deleteLater()
+
+    def test_training_background_worker_helpers_include_downloads(self):
+        widget = training_ui.TrainWidget()
+        worker = MagicMock()
+        worker.isRunning.return_value = True
+        widget._download_worker = worker
+
+        self.assertTrue(widget.has_running_background_workers())
+        widget.request_stop_background_workers()
+
+        worker.stop.assert_called_once_with()
+        widget._download_worker = None
+        widget.deleteLater()
+
+    def test_training_rejects_missing_custom_model_before_starting_worker(self):
+        widget = training_ui.TrainWidget()
+        widget.data_edit.setText("dataset.yaml")
+        widget.custom_model_edit.setText("missing-custom-model.pt")
+
+        with (
+            patch.object(widget, "_validate_dataset", return_value=True),
+            patch.object(QMessageBox, "warning") as warning,
+            patch.object(widget, "_start_training") as start_training,
+        ):
+            widget._on_start()
+
+        self.assertEqual(warning.call_args.args[1], "模型不存在")
+        start_training.assert_not_called()
+        widget.deleteLater()
+
+    def test_model_download_dialog_falls_back_when_preferred_source_is_unavailable(self):
+        download = training_ui.model_download("yolov8n-seg.pt")
+        dialog = training_ui.ModelDownloadDialog(
+            download,
+            Path("system_model/yolo/yolov8n-seg.pt"),
+            "huggingface",
+        )
+
+        self.assertEqual(dialog.selected_source_key, training_ui.OFFICIAL_SOURCE_KEY)
+        dialog.deleteLater()
+
     def test_training_completion_keeps_curves_visible_until_results_are_requested(self):
         widget = training_ui.TrainWidget()
 
@@ -284,6 +387,31 @@ class UiReliabilityTests(unittest.TestCase):
         self.assertFalse(widget.results_toggle_btn.isHidden())
         widget._toggle_results()
         self.assertFalse(widget.results_group.isHidden())
+        widget.deleteLater()
+
+    def test_pose_training_completion_loads_pose_curves_and_prediction(self):
+        widget = training_ui.TrainWidget()
+        widget.task_combo.setCurrentText("pose")
+        with tempfile.TemporaryDirectory() as directory:
+            save_dir = Path(directory)
+            image = np.zeros((40, 60, 3), dtype=np.uint8)
+            cv2.circle(image, (20, 20), 4, (0, 255, 255), -1)
+            for filename in (
+                "PosePR_curve.png",
+                "PoseF1_curve.png",
+                "PoseP_curve.png",
+                "PoseR_curve.png",
+                "confusion_matrix.png",
+                "confusion_matrix_normalized.png",
+                "val_batch0_pred.jpg",
+            ):
+                cv2.imwrite(str(save_dir / filename), image)
+            widget._current_save_dir = save_dir
+
+            widget._on_finished("训练完成!\n最佳模型: runs/train/weights/best.pt")
+
+            self.assertIsNotNone(widget.pr_label.pixmap())
+            self.assertIsNotNone(widget.validation_prediction_label.pixmap())
         widget.deleteLater()
 
     def test_annotation_stop_preserves_reference_until_worker_finishes(self):

@@ -3,9 +3,12 @@ from typing import Optional, Tuple
 
 import os
 import shutil
+import tempfile
+from pathlib import Path
 
 import cv2
 import numpy as np
+import yaml
 from ultralytics import YOLO
 
 from yolo26_app.core.logger import get_logger
@@ -136,9 +139,20 @@ class YOLOPredictor:
         if not self.model_path.lower().endswith(".pt"):
             ext = os.path.splitext(self.model_path)[1] if self.model_path else "未知"
             raise RuntimeError(f"{ext} 格式不支持验证，验证功能仅支持 .pt (PyTorch) 模型")
-        metrics = self.model.val(data=data, verbose=False)
         # 获取任务类型
         task = self._model_task or getattr(self.model, "task", "detect") or "detect"
+        validation_data = data
+        temporary_yaml = None
+        if task == "pose":
+            validation_data, temporary_yaml = self._prepare_pose_validation_data(data)
+        try:
+            metrics = self.model.val(data=validation_data, verbose=False)
+        finally:
+            if temporary_yaml is not None:
+                try:
+                    os.unlink(temporary_yaml)
+                except OSError:
+                    pass
         result = {"task": task}
         # 根据任务类型读取对应指标
         if task == "detect":
@@ -176,6 +190,112 @@ class YOLOPredictor:
                 result["map50"] = float(metrics.box.map50) if metrics.box.map50 is not None else 0.0
                 result["map50_95"] = float(metrics.box.map) if metrics.box.map is not None else 0.0
         return result
+
+    def _prepare_pose_validation_data(self, data: str) -> Tuple[str, Optional[str]]:
+        """Supply pose metadata from the loaded checkpoint without mutating the dataset YAML."""
+        data_path = os.path.abspath(data)
+        try:
+            with open(data_path, "r", encoding="utf-8") as file:
+                dataset = yaml.safe_load(file) or {}
+        except (OSError, yaml.YAMLError) as exc:
+            raise RuntimeError(f"无法读取姿态数据集配置: {exc}") from exc
+        if not isinstance(dataset, dict):
+            raise RuntimeError("姿态数据集配置必须是 YAML 映射")
+        kpt_shape = dataset.get("kpt_shape")
+        if self._valid_kpt_shape(kpt_shape):
+            return data_path, None
+
+        kpt_shape = self._model_kpt_shape()
+        if not self._valid_kpt_shape(kpt_shape):
+            raise RuntimeError(
+                "姿态数据集缺少 kpt_shape，且无法从当前模型读取关键点形状。"
+                "请使用姿态数据集 data.yaml，或添加例如 kpt_shape: [17, 3]。"
+            )
+        if not self._pose_labels_match(dataset, data_path, kpt_shape):
+            raise RuntimeError(
+                "当前数据集缺少 kpt_shape，且标签结构与姿态模型不匹配。"
+                "你可能选择了检测数据集 YAML；请改选导出 pose 数据时生成的 data.yaml。"
+            )
+        dataset["kpt_shape"] = list(map(int, kpt_shape))
+        raw_root = dataset.get("path")
+        if raw_root:
+            root = os.path.expanduser(str(raw_root))
+            if not os.path.isabs(root):
+                dataset["path"] = os.path.abspath(os.path.join(os.path.dirname(data_path), root))
+        else:
+            dataset["path"] = os.path.dirname(data_path)
+        descriptor, temporary_yaml = tempfile.mkstemp(prefix=".pose-validation-", suffix=".yaml")
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            yaml.safe_dump(dataset, file, allow_unicode=True, sort_keys=False)
+        return temporary_yaml, temporary_yaml
+
+    @staticmethod
+    def _valid_kpt_shape(value: object) -> bool:
+        return (
+            isinstance(value, (list, tuple))
+            and len(value) == 2
+            and all(isinstance(item, int) and item > 0 for item in value)
+            and value[1] in (2, 3)
+        )
+
+    def _model_kpt_shape(self) -> object:
+        for candidate in (
+            self.model,
+            getattr(self.model, "model", None),
+        ):
+            if candidate is None:
+                continue
+            value = getattr(candidate, "kpt_shape", None)
+            if self._valid_kpt_shape(value):
+                return value
+            model_yaml = getattr(candidate, "yaml", None)
+            if isinstance(model_yaml, dict):
+                value = model_yaml.get("kpt_shape")
+                if self._valid_kpt_shape(value):
+                    return value
+        return None
+
+    @staticmethod
+    def _pose_labels_match(dataset: dict, data_path: str, kpt_shape: object) -> bool:
+        """Return true only when at least one validation label has the expected pose columns."""
+        if not YOLOPredictor._valid_kpt_shape(kpt_shape):
+            return False
+        yaml_dir = os.path.dirname(data_path)
+        raw_root = os.path.expanduser(str(dataset.get("path") or yaml_dir))
+        root = raw_root if os.path.isabs(raw_root) else os.path.abspath(os.path.join(yaml_dir, raw_root))
+        raw_val = dataset.get("val", "images/val")
+        val_entries = raw_val if isinstance(raw_val, list) else [raw_val]
+        expected_columns = 5 + int(kpt_shape[0]) * int(kpt_shape[1])
+        checked = 0
+        for entry in val_entries:
+            image_path = os.path.expanduser(str(entry))
+            if not os.path.isabs(image_path):
+                image_path = os.path.join(root, image_path)
+            image_path = os.path.normpath(image_path)
+            candidates = []
+            if os.path.isdir(image_path):
+                normalized = Path(image_path)
+                parts = list(normalized.parts)
+                try:
+                    image_index = parts.index("images")
+                    parts[image_index] = "labels"
+                    label_dir = Path(*parts)
+                    candidates = list(label_dir.rglob("*.txt"))[:20]
+                except ValueError:
+                    pass
+            for label_path in candidates:
+                try:
+                    for line in label_path.read_text(encoding="utf-8").splitlines():
+                        if not line.strip():
+                            continue
+                        checked += 1
+                        if len(line.split()) != expected_columns:
+                            return False
+                        if checked >= 20:
+                            return True
+                except OSError:
+                    continue
+        return checked > 0
 
     @_serialized_model_access
     def export_model(self, format: str, output_dir: str, **kwargs) -> Tuple[str, bool, str]:
@@ -451,6 +571,29 @@ class YOLOPredictor:
             info["class_names"] = []
         return info
 
+    @_serialized_model_access
+    def get_training_data_path(self) -> str:
+        """Return the existing dataset YAML remembered by a loaded PyTorch checkpoint."""
+        if self.model is None:
+            return ""
+        candidates = (
+            getattr(self.model, "overrides", None),
+            getattr(getattr(self.model, "model", None), "args", None),
+            (getattr(self.model, "ckpt", None) or {}).get("train_args")
+            if isinstance(getattr(self.model, "ckpt", None), dict)
+            else None,
+        )
+        for settings in candidates:
+            if not isinstance(settings, dict):
+                continue
+            data = settings.get("data")
+            if not isinstance(data, (str, os.PathLike)) or not str(data).strip():
+                continue
+            path = os.path.abspath(os.path.expanduser(os.fspath(data)))
+            if os.path.isfile(path) and path.lower().endswith((".yaml", ".yml")):
+                return path
+        return ""
+
     def _should_quantize(self) -> Optional[int]:
         if self._is_onnx:
             return None
@@ -494,15 +637,17 @@ class YOLOPredictor:
         return ""
 
     def _draw_results(self, image_np: np.ndarray, results: object) -> np.ndarray:
+        annotated = image_np.copy()
+        used_native_plot = False
         try:
             plotted = results.plot()
             if plotted is not None and isinstance(plotted, np.ndarray):
-                return plotted
+                annotated = plotted
+                used_native_plot = True
         except Exception:
             pass
-        annotated = image_np.copy()
         try:
-            boxes = results.boxes
+            boxes = None if used_native_plot else results.boxes
             if boxes is not None:
                 for box in boxes:
                     x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
@@ -522,7 +667,7 @@ class YOLOPredictor:
         except Exception:
             pass
         try:
-            if hasattr(results, "masks") and results.masks is not None:
+            if not used_native_plot and hasattr(results, "masks") and results.masks is not None:
                 masks = results.masks.data
                 if masks is not None and len(masks) > 0:
                     for mask in masks:
@@ -531,6 +676,26 @@ class YOLOPredictor:
                         colored = np.zeros_like(annotated, dtype=np.uint8)
                         colored[mask_resized > 0] = (0, 0, 255)
                         annotated = cv2.addWeighted(annotated, 1.0, colored, 0.5, 0)
+        except Exception:
+            pass
+        try:
+            keypoints = None if used_native_plot else getattr(results, "keypoints", None)
+            data = getattr(keypoints, "data", None) if keypoints is not None else None
+            if data is not None:
+                if hasattr(data, "cpu"):
+                    data = data.cpu()
+                if hasattr(data, "numpy"):
+                    data = data.numpy()
+                for instance in np.asarray(data):
+                    visible_points = []
+                    for point in instance:
+                        x, y = int(point[0]), int(point[1])
+                        visible = len(point) < 3 or float(point[2]) > 0.25
+                        if visible and x >= 0 and y >= 0:
+                            cv2.circle(annotated, (x, y), 4, (0, 255, 255), -1)
+                            visible_points.append((x, y))
+                    for start, end in zip(visible_points, visible_points[1:]):
+                        cv2.line(annotated, start, end, (255, 0, 255), 2)
         except Exception:
             pass
         return annotated

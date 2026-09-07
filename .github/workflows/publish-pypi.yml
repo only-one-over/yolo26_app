@@ -13,6 +13,8 @@ jobs:
   build:
     name: Build Python distributions
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.package.outputs.version }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -25,15 +27,64 @@ jobs:
           python -m pip install --upgrade pip build twine
           python -m build
           twine check dist/*
+      - name: Read built package version
+        id: package
+        shell: bash
+        run: |
+          version="$(python -c "from pathlib import Path; from packaging.utils import parse_wheel_filename; print(parse_wheel_filename(next(Path('dist').glob('*.whl')).name)[1])")"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
       - uses: actions/upload-artifact@v5
         with:
           name: python-package-distributions
           path: dist/
           if-no-files-found: error
 
+  check_pypi:
+    name: Check whether the PyPI version already exists
+    needs: build
+    runs-on: ubuntu-latest
+    outputs:
+      exists: ${{ steps.pypi_version.outputs.exists }}
+    steps:
+      - name: Check yolo26-app version on PyPI
+        id: pypi_version
+        shell: bash
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [[ "${REF_TYPE}" == "tag" && "${REF_NAME#v}" != "${VERSION}" ]]; then
+            echo "::error::Git tag ${REF_NAME} does not match package version ${VERSION}."
+            exit 1
+          fi
+
+          status="$(curl --silent --show-error --location --output /dev/null --write-out "%{http_code}" --retry 3 "https://pypi.org/pypi/yolo26-app/${VERSION}/json")"
+
+          case "${status}" in
+            200)
+              echo "exists=true" >> "${GITHUB_OUTPUT}"
+              echo "::notice::yolo26-app ${VERSION} already exists on PyPI; upload skipped."
+              {
+                echo "## PyPI publish skipped"
+                echo
+                echo "yolo26-app ${VERSION} already exists on PyPI, so no files were uploaded."
+              } >> "${GITHUB_STEP_SUMMARY}"
+              ;;
+            404)
+              echo "exists=false" >> "${GITHUB_OUTPUT}"
+              echo "yolo26-app ${VERSION} is not on PyPI; continuing to publish."
+              ;;
+            *)
+              echo "::error::PyPI version check returned HTTP ${status}."
+              exit 1
+              ;;
+          esac
+
   publish:
     name: Publish yolo26-app to PyPI
-    needs: build
+    needs: [build, check_pypi]
+    if: needs.check_pypi.outputs.exists == 'false'
     runs-on: ubuntu-latest
     environment:
       name: pypi

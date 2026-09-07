@@ -30,8 +30,11 @@ from PyQt6.QtWidgets import (
     QFrame,
     QTabWidget,
     QSplitter,
+    QDialog,
+    QDialogButtonBox,
+    QProgressDialog,
 )
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer, QSettings
 from PyQt6.QtGui import QCloseEvent, QPixmap, QShowEvent
 
 from yolo26_app.core.config import TrainConfig, ProjectConfig, normalize_augmentation_preset
@@ -44,6 +47,13 @@ from yolo26_app.core.model_registry import (
     AUGMENTATION_PRESETS,
 )
 from yolo26_app.core.trainer import YOLOTrainer
+from yolo26_app.core.model_download import (
+    OFFICIAL_SOURCE_KEY,
+    ModelDownloadWorker,
+    model_download,
+    pretrained_model_filename,
+    pretrained_model_path,
+)
 from yolo26_app.ui import styles
 
 logger = get_logger(__name__)
@@ -67,6 +77,41 @@ TASK_INFO = {
     "classify": "图像分类 — 对整张图片进行类别分类",
     "pose": "姿态估计 — 检测人体关键点和骨架",
 }
+
+
+class ModelDownloadDialog(QDialog):
+    """Ask the user which verified source should provide a missing model."""
+
+    def __init__(self, download, destination: Path, preferred_source: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("需要下载训练模型")
+        layout = QVBoxLayout(self)
+        message = QLabel(
+            f"未找到训练模型：{download.filename}\n\n"
+            f"下载位置：{destination}\n\n"
+            "请选择下载源。文件下载完成并通过 SHA-256 校验后将自动开始训练。"
+        )
+        message.setWordWrap(True)
+        layout.addWidget(message)
+        self.source_combo = QComboBox(self)
+        for source in download.sources:
+            self.source_combo.addItem(source.label, source.key)
+        preferred_index = self.source_combo.findData(preferred_source)
+        self.source_combo.setCurrentIndex(preferred_index if preferred_index >= 0 else 0)
+        layout.addWidget(self.source_combo)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("下载")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    @property
+    def selected_source_key(self) -> str:
+        return str(self.source_combo.currentData())
 
 
 def parse_results_csv(csv_path: Path) -> dict:
@@ -109,6 +154,10 @@ class TrainWidget(QWidget):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._trainer: Optional[YOLOTrainer] = None
+        self._download_worker: Optional[ModelDownloadWorker] = None
+        self._download_progress: Optional[QProgressDialog] = None
+        self._pending_train_config: Optional[TrainConfig] = None
+        self._pending_download_source: str = ""
         self._project_path: str = ""
         self._setup_ui()
         self._csv_timer = QTimer(self)
@@ -491,6 +540,17 @@ class TrainWidget(QWidget):
         cm_scroll.setWidget(cm_container)
         self.curves_tab.addTab(cm_scroll, "混淆矩阵")
 
+        # 验证预测标签页（pose 任务可直观看到关键点预测）
+        prediction_scroll = QScrollArea(self)
+        prediction_scroll.setWidgetResizable(True)
+        prediction_container = QWidget()
+        prediction_layout = QVBoxLayout(prediction_container)
+        self.validation_prediction_label = QLabel("训练完成后显示验证集预测结果")
+        self.validation_prediction_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        prediction_layout.addWidget(self.validation_prediction_label)
+        prediction_scroll.setWidget(prediction_container)
+        self.curves_tab.addTab(prediction_scroll, "验证预测")
+
         right_layout.addWidget(self.curves_tab)
 
         self.results_group = QGroupBox("训练结果")
@@ -797,6 +857,122 @@ class TrainWidget(QWidget):
         self.erasing_spin.setEnabled(enabled)
         self.auto_augment_combo.setEnabled(enabled)
 
+    def _set_download_state(self, downloading: bool, filename: str = "") -> None:
+        self.start_btn.setEnabled(not downloading)
+        self.stop_btn.setEnabled(False)
+        self._set_form_enabled(not downloading)
+        self.status_label.setText(f"正在下载模型: {filename}" if downloading else "就绪")
+
+    def _start_training(self, config: TrainConfig, initial_log: str = "") -> None:
+        project_path = self._project_path or ""
+        self._persist_train_config(config)
+
+        self._trainer = YOLOTrainer(config, project_path)
+        self._trainer.progress_signal.connect(self._on_progress)
+        self._trainer.log_signal.connect(self._on_log)
+        self._trainer.finished_signal.connect(self._on_finished)
+        self._trainer.error_signal.connect(self._on_error)
+        self._trainer.save_dir_signal.connect(self._on_save_dir)
+
+        self.log_text.clear()
+        if initial_log:
+            self.log_text.append(initial_log)
+        self.progress_bar.setValue(0)
+        self.status_label.setText("训练中...")
+        self.results_group.hide()
+        self.results_toggle_btn.setVisible(False)
+        self.start_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self._set_form_enabled(False)
+        self._current_save_dir = None
+        self._csv_timer.stop()
+        self._trainer.start()
+
+    def _offer_model_download(self, config: TrainConfig, filename: str, destination: Path) -> None:
+        download = model_download(filename)
+        settings = QSettings("YOLO26", "YOLO26 App")
+        preferred = str(
+            settings.value("training/model_download_source", OFFICIAL_SOURCE_KEY)
+        )
+        dialog = ModelDownloadDialog(download, destination, preferred, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        source_key = dialog.selected_source_key
+        source = next(source for source in download.sources if source.key == source_key)
+
+        self._pending_train_config = config
+        self._pending_download_source = source.key
+        self._set_download_state(True, filename)
+        self.log_text.clear()
+        self.log_text.append(f"模型不存在，准备从 {source.label} 下载: {filename}")
+        self.log_text.append(f"保存到: {destination}")
+        progress = QProgressDialog(f"正在下载 {filename}...", "取消", 0, 100, self)
+        progress.setWindowTitle("下载训练模型")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        worker = ModelDownloadWorker(source, destination, download.sha256)
+        worker.progress.connect(progress.setValue)
+        worker.completed.connect(self._on_model_downloaded)
+        worker.cancelled.connect(self._on_model_download_cancelled)
+        worker.error.connect(self._on_model_download_error)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(self._on_download_worker_finished)
+        progress.canceled.connect(worker.stop)
+        self._download_progress = progress
+        self._download_worker = worker
+        worker.start()
+        progress.show()
+
+    def _finish_download_ui(self) -> None:
+        if self._download_progress is not None:
+            self._download_progress.close()
+            self._download_progress.deleteLater()
+            self._download_progress = None
+
+    def _on_model_downloaded(self, model_path: str) -> None:
+        config = self._pending_train_config
+        source_key = self._pending_download_source
+        self._pending_train_config = None
+        self._pending_download_source = ""
+        self._finish_download_ui()
+        if source_key:
+            QSettings("YOLO26", "YOLO26 App").setValue(
+                "training/model_download_source", source_key
+            )
+        if config is not None:
+            self._start_training(config, f"模型下载并校验完成: {model_path}")
+
+    def _on_model_download_cancelled(self) -> None:
+        self._pending_train_config = None
+        self._pending_download_source = ""
+        self._finish_download_ui()
+        self._set_download_state(False)
+        self.log_text.append("模型下载已取消")
+
+    def _on_model_download_error(self, message: str) -> None:
+        self._pending_train_config = None
+        self._pending_download_source = ""
+        self._finish_download_ui()
+        self._set_download_state(False)
+        QMessageBox.warning(self, "模型下载失败", message)
+
+    def _on_download_worker_finished(self) -> None:
+        self._download_worker = None
+
+    def has_running_background_workers(self) -> bool:
+        return bool(
+            (self._trainer is not None and self._trainer.isRunning())
+            or (self._download_worker is not None and self._download_worker.isRunning())
+        )
+
+    def request_stop_background_workers(self) -> None:
+        if self._download_worker is not None and self._download_worker.isRunning():
+            self._download_worker.stop()
+            self.status_label.setText("正在取消模型下载...")
+        if self._trainer is not None and self._trainer.isRunning():
+            self._trainer.stop()
+
     def _validate_dataset(self) -> bool:
         data_path = self.data_edit.text().strip()
         if not data_path or not Path(data_path).exists():
@@ -855,6 +1031,8 @@ class TrainWidget(QWidget):
         return True
 
     def _on_start(self) -> None:
+        if self._download_worker is not None and self._download_worker.isRunning():
+            return
         if not self.data_edit.text().strip():
             QMessageBox.warning(self, "验证失败", "请先选择数据集配置文件 (.yaml)")
             return
@@ -863,6 +1041,13 @@ class TrainWidget(QWidget):
             return
 
         custom_model = self.custom_model_edit.text().strip()
+        if custom_model and not Path(custom_model).is_file():
+            QMessageBox.warning(
+                self,
+                "模型不存在",
+                f"自定义模型文件不存在：\n{custom_model}\n\n请重新选择有效的模型文件。",
+            )
+            return
         if custom_model.lower().endswith((".pt", ".pth")):
             trusted = QMessageBox.warning(
                 self,
@@ -876,32 +1061,22 @@ class TrainWidget(QWidget):
                 return
 
         config = self._build_config()
-        project_path = self._project_path or ""
+        if not custom_model:
+            try:
+                filename = pretrained_model_filename(
+                    config.model_family, config.task, config.model_size
+                )
+                resolved = pretrained_model_path(filename)
+                if not resolved.is_file():
+                    from yolo26_app.core.paths import SYSTEM_MODEL_SUBDIRS
 
-        # 训练前保存配置到项目
-        self._persist_train_config(config)
-
-        self._trainer = YOLOTrainer(config, project_path)
-        self._trainer.progress_signal.connect(self._on_progress)
-        self._trainer.log_signal.connect(self._on_log)
-        self._trainer.finished_signal.connect(self._on_finished)
-        self._trainer.error_signal.connect(self._on_error)
-        self._trainer.save_dir_signal.connect(self._on_save_dir)
-
-        self.log_text.clear()
-        self.progress_bar.setValue(0)
-        self.status_label.setText("训练中...")
-        self.results_group.hide()
-        self.results_toggle_btn.setVisible(False)
-
-        self.start_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
-        self._set_form_enabled(False)
-
-        self._current_save_dir = None
-        self._csv_timer.stop()
-
-        self._trainer.start()
+                    destination = SYSTEM_MODEL_SUBDIRS["yolo"] / filename
+                    self._offer_model_download(config, filename, destination)
+                    return
+            except ValueError as exc:
+                QMessageBox.warning(self, "模型配置错误", str(exc))
+                return
+        self._start_training(config)
 
     def _on_stop(self) -> None:
         if self._trainer and self._trainer.isRunning():
@@ -911,6 +1086,16 @@ class TrainWidget(QWidget):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._csv_timer.stop()
+        if self._download_worker is not None and self._download_worker.isRunning():
+            self._download_worker.stop()
+            self.status_label.setText("正在取消模型下载...")
+            QMessageBox.warning(
+                self,
+                "下载仍在进行",
+                "模型下载正在取消，请等待下载任务结束后再关闭应用。",
+            )
+            event.ignore()
+            return
         if self._trainer is not None and self._trainer.isRunning():
             self._on_stop()
             QMessageBox.warning(
@@ -983,9 +1168,13 @@ class TrainWidget(QWidget):
             ("train/box_loss", "train/box", "#1f77b4"),
             ("train/cls_loss", "train/cls", "#ff7f0e"),
             ("train/seg_loss", "train/seg", "#2ca02c"),
+            ("train/pose_loss", "train/pose", "#17becf"),
+            ("train/kobj_loss", "train/kobj", "#bcbd22"),
             ("val/box_loss", "val/box", "#d62728"),
             ("val/cls_loss", "val/cls", "#9467bd"),
             ("val/seg_loss", "val/seg", "#8c564b"),
+            ("val/pose_loss", "val/pose", "#e377c2"),
+            ("val/kobj_loss", "val/kobj", "#7f7f7f"),
         ]
         for col_name, legend_name, color in loss_columns:
             if col_name in columns:
@@ -993,8 +1182,10 @@ class TrainWidget(QWidget):
         # mAP 曲线
         self.map_plot.clear()
         map_columns = [
-            ("metrics/mAP50(B)", "mAP50", "#1f77b4"),
-            ("metrics/mAP50-95(B)", "mAP50-95", "#ff7f0e"),
+            ("metrics/mAP50(B)", "box mAP50", "#1f77b4"),
+            ("metrics/mAP50-95(B)", "box mAP50-95", "#ff7f0e"),
+            ("metrics/mAP50(P)", "pose mAP50", "#2ca02c"),
+            ("metrics/mAP50-95(P)", "pose mAP50-95", "#d62728"),
         ]
         for col_name, legend_name, color in map_columns:
             if col_name in columns:
@@ -1038,12 +1229,14 @@ class TrainWidget(QWidget):
         # 加载 PNG 图表
         if self._current_save_dir is not None:
             save_dir = self._current_save_dir
+            task = self.task_combo.currentText()
+            curve_prefix = "Pose" if task == "pose" else ""
             # PR/F1/P/R
             png_map = [
-                (self.pr_label, "PR_curve.png", "PR 曲线"),
-                (self.f1_label, "F1_curve.png", "F1 曲线"),
-                (self.p_label, "P_curve.png", "P 曲线"),
-                (self.r_label, "R_curve.png", "R 曲线"),
+                (self.pr_label, f"{curve_prefix}PR_curve.png", "PR 曲线"),
+                (self.f1_label, f"{curve_prefix}F1_curve.png", "F1 曲线"),
+                (self.p_label, f"{curve_prefix}P_curve.png", "P 曲线"),
+                (self.r_label, f"{curve_prefix}R_curve.png", "R 曲线"),
                 (self.cm_label, "confusion_matrix.png", "混淆矩阵"),
                 (self.cm_norm_label, "confusion_matrix_normalized.png", "归一化混淆矩阵"),
             ]
@@ -1062,6 +1255,20 @@ class TrainWidget(QWidget):
                         label.setText(f"{default_text} - 图表加载失败")
                 else:
                     label.setText(f"无此图表: {filename}")
+            prediction_images = sorted(save_dir.glob("val_batch*_pred.jpg"))
+            if prediction_images:
+                pixmap = QPixmap(str(prediction_images[0]))
+                if not pixmap.isNull():
+                    self.validation_prediction_label.setPixmap(
+                        pixmap.scaledToWidth(
+                            max(self.validation_prediction_label.width(), 600),
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                    )
+                else:
+                    self.validation_prediction_label.setText("验证预测图加载失败")
+            else:
+                self.validation_prediction_label.setText("未生成验证预测图")
             # 最终刷新一次曲线
             self._refresh_curves()
 

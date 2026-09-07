@@ -850,18 +850,12 @@ class TestWidget(QWidget):
             return
         if self._check_model_busy():
             return
-        data_path = ""
-        if self._project_config is not None:
-            data_yaml = Path(self._project_config.project_path) / "datasets" / "data.yaml"
-            if data_yaml.exists():
-                data_path = str(data_yaml)
-        if not data_path:
-            data_path, _ = QFileDialog.getOpenFileName(
-                self,
-                "选择数据集配置文件",
-                self._get_project_subdir("datasets"),
-                "YAML (*.yaml *.yml)",
-            )
+        data_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择验证数据集配置文件",
+            self._validation_dialog_start_path(),
+            "YAML (*.yaml *.yml)",
+        )
         if not data_path:
             return
         self.validate_btn.setEnabled(False)
@@ -874,6 +868,13 @@ class TestWidget(QWidget):
         self._validate_worker.finished.connect(lambda: setattr(self, "_validate_worker", None))
         self._validate_worker.start()
         self._validate_worker.finished.connect(self._validate_worker.deleteLater)
+
+    def _validation_dialog_start_path(self) -> str:
+        """Choose a useful initial file or directory while always requiring user confirmation."""
+        training_data = self.predictor.get_training_data_path()
+        if training_data:
+            return training_data
+        return self._get_project_subdir("datasets")
 
     def _on_validate_done(self, metrics: dict) -> None:
         self.validate_btn.setEnabled(True)

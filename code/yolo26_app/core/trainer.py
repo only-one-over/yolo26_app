@@ -4,7 +4,7 @@ from pathlib import Path
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from yolo26_app.core.config import TrainConfig
-from yolo26_app.core.model_registry import MODEL_FAMILY_TASK_MODEL_MAP, AUGMENTATION_PRESET_LABELS
+from yolo26_app.core.model_registry import AUGMENTATION_PRESET_LABELS
 
 
 class YOLOTrainer(QThread):
@@ -107,16 +107,20 @@ class YOLOTrainer(QThread):
             if self.config.pretrained_model:
                 model_file = self.config.pretrained_model
             else:
-                family = self.config.model_family or "yolo26"
-                family_map = MODEL_FAMILY_TASK_MODEL_MAP.get(family, MODEL_FAMILY_TASK_MODEL_MAP["yolo26"])
-                model_template = family_map.get(task, family_map["detect"])
-                model_file = model_template.format(size=size)
-                # CUDA-Full 内置模型优先；普通包仍由 Ultralytics 按需下载。
-                from yolo26_app.core.bundled_models import resolve_model_path
-                from yolo26_app.core.paths import SYSTEM_MODEL_SUBDIRS
-                yolo_model_dir = SYSTEM_MODEL_SUBDIRS["yolo"]
-                yolo_model_dir.mkdir(parents=True, exist_ok=True)
-                model_file = str(resolve_model_path(yolo_model_dir, model_file))
+                from yolo26_app.core.model_download import (
+                    pretrained_model_filename,
+                    pretrained_model_path,
+                )
+
+                filename = pretrained_model_filename(
+                    self.config.model_family or "yolo26", task, size
+                )
+                model_file = str(pretrained_model_path(filename))
+
+            if not Path(model_file).is_file():
+                raise FileNotFoundError(
+                    f"训练模型不存在: {model_file}。请返回训练页面选择或下载模型。"
+                )
 
             self.log_signal.emit(f"加载模型: {model_file}")
             model = YOLO(model_file)
