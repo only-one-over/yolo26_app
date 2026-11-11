@@ -4,7 +4,7 @@
 
 基于 Ultralytics YOLO 的桌面端标注、训练和推理应用，支持 YOLO26 与 YOLOv8。
 
-[![Python](https://img.shields.io/badge/Python-3.10--3.12-blue.svg)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/Python-3.11--3.12-blue.svg)](https://www.python.org/)
 [![PyQt6](https://img.shields.io/badge/PyQt6-6.0+-green.svg)](https://www.riverbankcomputing.com/software/pyqt/)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -31,7 +31,7 @@
 
 ### Windows 一键安装
 
-要求 Python 3.10-3.12。克隆项目后运行统一安装引导器：
+要求 Python 3.11-3.12。克隆项目后运行统一安装引导器：
 
 ~~~bat
 git clone https://github.com/only-one-over/yolo26_app.git
@@ -56,7 +56,7 @@ install.bat --dry-run
 CPU 环境：
 
 ~~~bash
-conda create -n yolo26-app python=3.10 -y
+conda create -n yolo26-app python=3.11 -y
 conda activate yolo26-app
 python -m pip install -r requirements-lock-cpu.txt
 python -m pip install --no-deps .
@@ -65,7 +65,7 @@ python -m pip install --no-deps .
 NVIDIA CUDA 12.1 环境：
 
 ~~~bash
-conda create -n yolo26-app python=3.10 -y
+conda create -n yolo26-app python=3.11 -y
 conda activate yolo26-app
 python -m pip install -r requirements-lock-cuda-cu121.txt
 python -m pip install --no-deps .

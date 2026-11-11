@@ -1,4 +1,4 @@
-# Shared direct runtime pins for the tested Python 3.10-3.12 environment.
+# Shared direct runtime pins for the Python 3.11-3.12 environment.
 # Install one of the profile files instead of this file directly.
 ultralytics==8.4.0
 PyQt6==6.7.1
@@ -7,4 +7,6 @@ numpy==1.26.4
 pyyaml==6.0.1
 pyqtgraph==0.13.7
 onnx==1.22.0
-Pillow==12.3.0
+Pillow==13.0.0
+filelock==4.2.1
+setuptools>=84.1.0

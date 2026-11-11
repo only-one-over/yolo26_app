@@ -9,6 +9,7 @@
 | [环境与模型](environment-and-models.md) | Python、GPU、可选组件、TensorRT 和模型权重 |
 | [开发指南](development.md) | 项目结构、核心模块、测试与扩展方式 |
 | [诊断与排障](troubleshooting.md) | 日志、诊断报告和常见问题 |
+| [v1.0.5 发布说明](releases/v1.0.5.md) | 图片目录推理、历史缓存、教程与 Python 3.11 要求 |
 | [v1.0.4 安装与使用说明](releases/v1.0.4.md) | Windows 便携版启动修复、安装器、Conda、桌面快捷方式与便携包说明 |
 | [v1.0.3 发布说明](releases/v1.0.3.md) | CUDA-Full 离线包、下载选择、内置模型与已知事项 |
 

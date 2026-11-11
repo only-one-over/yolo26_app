@@ -15,7 +15,7 @@ if not errorlevel 1 (
 ) else (
     where py >nul 2>&1
     if errorlevel 1 (
-        echo [错误] 未找到 Python 3.10-3.12，请先安装 Python。
+        echo [错误] 未找到 Python 3.11-3.12，请先安装 Python。
         echo 下载地址: https://www.python.org/downloads/
         pause
         exit /b 1

@@ -9,7 +9,8 @@ numpy>=1.26,<2
 pyyaml>=6,<7
 pyqtgraph>=0.13,<1
 onnx>=1.22,<2
-Pillow>=12.3,<13
+Pillow>=13,<14
+filelock>=4.2.1,<5
 
 # ===== 可选依赖（按需安装） =====
 # SAM 2 交互式分割标注：

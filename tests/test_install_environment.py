@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -20,8 +23,15 @@ def _load_install_module():
 def test_install_bootstrap_supports_only_tested_python_range() -> None:
     module = _load_install_module()
 
-    assert module.MIN_PYTHON == (3, 10)
+    assert module.MIN_PYTHON == (3, 11)
     assert module.MAX_PYTHON_EXCLUSIVE == (3, 13)
+
+    for version in ((3, 11), (3, 12)):
+        with patch.object(module.sys, "version_info", version):
+            module.check_system_python()
+    for version in ((3, 10), (3, 13)):
+        with patch.object(module.sys, "version_info", version), pytest.raises(RuntimeError):
+            module.check_system_python()
 
 
 def test_cpu_and_cuda_profiles_use_distinct_runtime_builds() -> None:

@@ -2,7 +2,7 @@
 
 ## 基础环境
 
-项目支持 Python 3.10–3.12。最终用户首次安装建议使用项目根目录的 `install.bat`（Windows）或 `install.sh`（Linux/macOS）：脚本会创建虚拟环境、安装经过测试的 CPU/CUDA 依赖组合、运行 `pip check`，并在 Windows 桌面创建快捷方式。
+项目支持 Python 3.11–3.12。最终用户首次安装建议使用项目根目录的 `install.bat`（Windows）或 `install.sh`（Linux/macOS）：脚本会创建虚拟环境、安装锁定的 CPU/CUDA 依赖组合、运行 `pip check`，并在 Windows 桌面创建快捷方式。
 
 Windows 自动选择配置：
 

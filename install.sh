@@ -9,7 +9,7 @@ if command -v python3 >/dev/null 2>&1; then
 elif command -v python >/dev/null 2>&1; then
     PYTHON=python
 else
-    echo "[错误] 未找到 Python 3.10-3.12，请先安装 Python。" >&2
+    echo "[错误] 未找到 Python 3.11-3.12，请先安装 Python。" >&2
     exit 1
 fi
 

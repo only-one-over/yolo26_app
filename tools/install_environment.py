@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Sequence
 
 
-MIN_PYTHON = (3, 10)
+MIN_PYTHON = (3, 11)
 MAX_PYTHON_EXCLUSIVE = (3, 13)
 DEFAULT_VENV_DIR = "venv"
 CUDA_PROFILE = "cuda"

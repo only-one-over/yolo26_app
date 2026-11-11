@@ -4,7 +4,7 @@
 
 **An all-in-one desktop app for annotation, training, and inference based on Ultralytics YOLO26**
 
-[![Python](https://img.shields.io/badge/Python-3.10--3.12-blue.svg)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/Python-3.11--3.12-blue.svg)](https://www.python.org/)
 [![PyQt6](https://img.shields.io/badge/PyQt6-6.0+-green.svg)](https://www.riverbankcomputing.com/software/pyqt/)
 [![Ultralytics](https://img.shields.io/badge/Ultralytics-YOLO26-orange.svg)](https://github.com/ultralytics/ultralytics)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -214,7 +214,7 @@ The training interface has a built-in training curve visualization panel — no 
 
 ### Requirements
 
-- Python 3.10-3.12
+- Python 3.11-3.12
 - NVIDIA GPU is optional; CPU mode is supported but slower.
 
 ### Installation
@@ -570,7 +570,7 @@ TestWidget._on_timer_timeout (video stream)
 
 | Tech | Version | Purpose |
 |------|---------|---------|
-| Python | 3.10-3.12 | Programming language |
+| Python | 3.11-3.12 | Programming language |
 | PyQt6 | 6.0+ | GUI framework |
 | Ultralytics | 8.0+ | YOLO framework |
 | PyTorch | — | Deep learning |
