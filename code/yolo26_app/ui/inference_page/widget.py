@@ -21,9 +21,11 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QProgressBar,
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QSlider,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -35,12 +37,15 @@ from yolo26_app.core.predictor import YOLOPredictor
 from yolo26_app.core.realsense_camera import RealSenseCamera
 from yolo26_app.ui import styles
 from yolo26_app.ui.export_dialog import ExportDialog
+from yolo26_app.ui.inference_page.cache import cache_root, delete_batch, list_batches
 
 logger = get_logger(__name__)
 
 
 from yolo26_app.ui.inference_page.workers import (
     _ExportWorker,
+    _BatchPredictWorker,
+    _BatchReadWorker,
     _ImagePredictWorker,
     _InferenceWorker,
     _ModelLoadWorker,
@@ -71,6 +76,11 @@ class TestWidget(QWidget):
         self._show_depth = False
         self._batch_images: List[str] = []
         self._batch_index: int = 0
+        self._batch_cache = []
+        self._batch_predict_worker = None
+        self._batch_reader = None
+        self._retired_batch_readers = []
+        self._batch_path = None
         self._inference_worker: Optional[_InferenceWorker] = None
         self._retired_inference_workers: List[_InferenceWorker] = []
         self._last_frame: Optional[np.ndarray] = None
@@ -245,6 +255,12 @@ class TestWidget(QWidget):
         self.next_btn.clicked.connect(self._next_batch_image)
         self.next_btn.setVisible(False)
         stats_layout.addWidget(self.next_btn)
+        self.history_btn = QPushButton("历史结果")
+        self.history_btn.clicked.connect(self._open_batch_history)
+        stats_layout.addWidget(self.history_btn)
+        self.clear_cache_btn = QPushButton("清理缓存")
+        self.clear_cache_btn.clicked.connect(self._delete_batch_history)
+        stats_layout.addWidget(self.clear_cache_btn)
         self.validate_btn = QPushButton("验证模型")
         self.validate_btn.clicked.connect(self._on_validate)
         stats_layout.addWidget(self.validate_btn)
@@ -252,6 +268,25 @@ class TestWidget(QWidget):
         self.export_btn.clicked.connect(self._on_export_clicked)
         stats_layout.addWidget(self.export_btn)
         results_layout.addLayout(stats_layout)
+
+        self.batch_progress = QProgressBar()
+        self.batch_progress.setVisible(False)
+        results_layout.addWidget(self.batch_progress)
+        self.batch_navigation = QWidget()
+        batch_nav_layout = QHBoxLayout(self.batch_navigation)
+        batch_nav_layout.setContentsMargins(0, 0, 0, 0)
+        self.batch_slider = QSlider(Qt.Orientation.Horizontal)
+        self.batch_slider.setTracking(False)
+        self.batch_slider.valueChanged.connect(self._go_to_batch_image)
+        batch_nav_layout.addWidget(self.batch_slider)
+        self.batch_number = QSpinBox()
+        self.batch_number.setKeyboardTracking(False)
+        self.batch_number.valueChanged.connect(self._go_to_batch_image)
+        batch_nav_layout.addWidget(self.batch_number)
+        self.batch_total_label = QLabel()
+        batch_nav_layout.addWidget(self.batch_total_label)
+        self.batch_navigation.setVisible(False)
+        results_layout.addWidget(self.batch_navigation)
 
         self.val_result_group = QGroupBox("验证结果")
         val_layout = QVBoxLayout()
@@ -314,6 +349,7 @@ class TestWidget(QWidget):
         }
 
     def set_project_config(self, config: Optional[ProjectConfig]) -> None:
+        self._clear_batch()
         if config is None:
             # 自由空间模式:清空
             self._project_config = None
@@ -459,6 +495,7 @@ class TestWidget(QWidget):
         self._model_load_worker = None
         self._set_model_state(self.STATE_IDLE)
         if success:
+            self._clear_batch()
             task = info.get("task", "unknown")
             names = info.get("class_names", [])
             ext = Path(model_path).suffix.lower()
@@ -485,6 +522,8 @@ class TestWidget(QWidget):
         QMessageBox.critical(self, "模型加载失败", f"模型加载失败：\n{detail}")
 
     def _on_select_image(self) -> None:
+        if self._check_model_busy():
+            return
         path, _ = QFileDialog.getOpenFileName(
             self,
             "选择图片",
@@ -493,15 +532,14 @@ class TestWidget(QWidget):
         )
         if not path:
             return
-        self._batch_images = []
-        self._batch_index = 0
-        self.prev_btn.setVisible(False)
-        self.next_btn.setVisible(False)
+        self._clear_batch()
         self._run_image_predict(path)
 
     def _select_image_directory(self) -> None:
         if self.predictor.model is None:
             QMessageBox.warning(self, "提示", "请先加载模型")
+            return
+        if self._check_model_busy():
             return
         dir_path = QFileDialog.getExistingDirectory(
             self, "选择图片目录", self._get_project_subdir("images")
@@ -509,8 +547,10 @@ class TestWidget(QWidget):
         if not dir_path:
             return
         extensions = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
-        self._batch_images = []
+        self._clear_batch()
+        cache_directory = cache_root(self._project_config).resolve()
         for root, dirs, files in os.walk(dir_path):
+            dirs[:] = [d for d in dirs if (Path(root) / d).resolve() != cache_directory]
             for f in files:
                 if os.path.splitext(f)[1].lower() in extensions:
                     self._batch_images.append(os.path.join(root, f))
@@ -519,15 +559,167 @@ class TestWidget(QWidget):
             QMessageBox.warning(self, "提示", "所选目录中没有找到图片文件")
             return
         self._batch_index = 0
-        self.prev_btn.setVisible(True)
-        self.next_btn.setVisible(True)
-        self._show_batch_image()
+        self._set_model_state(self.STATE_PREDICTING)
+        self.batch_progress.setRange(0, len(self._batch_images))
+        self.batch_progress.setValue(0)
+        self.batch_progress.setFormat("预处理图片: %v/%m")
+        self.batch_progress.setVisible(True)
+        self.stop_btn.setEnabled(True)
+        self.result_label.setText("正在预处理图片...")
+        self._batch_predict_worker = _BatchPredictWorker(
+            self.predictor, self._batch_images[:], self.conf_spin.value(),
+            self.iou_spin.value(), cache_root(self._project_config), **self._get_advanced_params()
+        )
+        worker = self._batch_predict_worker
+        worker.progress_signal.connect(self.batch_progress.setValue)
+        worker.done_signal.connect(self._on_batch_done)
+        worker.error_signal.connect(self._on_batch_error)
+        worker.stop_status_signal.connect(self._on_stop_status)
+        worker.finished.connect(self._on_batch_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
-    def _show_batch_image(self) -> None:
+    def _clear_batch(self) -> None:
+        if self._batch_predict_worker is not None:
+            self._batch_predict_worker.request_stop()
+        self._clear_batch_reader_only()
+        self._batch_path = None
+        self._batch_images = []
+        self._batch_cache = []
+        self._batch_index = 0
+        self.prev_btn.setVisible(False)
+        self.next_btn.setVisible(False)
+        self.batch_navigation.setVisible(False)
+        self.batch_progress.setVisible(False)
+        self.result_label.setText("等待推理...")
+        self.det_count_label.setText("检测数量: 0")
+        self.fps_label.setText("FPS: 0")
+
+    def _dispose_batch_reader(self, reader) -> None:
+        if reader in self._retired_batch_readers:
+            self._retired_batch_readers.remove(reader)
+        reader.deleteLater()
+
+    def _on_batch_done(self, batch) -> None:
         if not self._batch_images:
             return
-        path = self._batch_images[self._batch_index]
-        self._run_image_predict(path)
+        self._open_batch(*batch)
+
+    def _open_batch(self, path, manifest) -> None:
+        self._clear_batch_reader_only()
+        self._batch_path = path
+        self._batch_cache = manifest["images"]
+        self._batch_images = [item["source"] for item in self._batch_cache]
+        self._batch_index = 0
+        self._batch_reader = _BatchReadWorker(path, self._batch_cache)
+        self._batch_reader.result_signal.connect(self._on_batch_image_read)
+        self._batch_reader.start()
+        total = len(self._batch_cache)
+        self.batch_slider.setRange(1, total)
+        self.batch_number.setRange(1, total)
+        self.batch_total_label.setText(f"/ {total}")
+        self.prev_btn.setVisible(True)
+        self.next_btn.setVisible(True)
+        self.batch_navigation.setVisible(True)
+        self.batch_progress.setVisible(False)
+        self._show_batch_image()
+
+    def _clear_batch_reader_only(self) -> None:
+        reader, self._batch_reader = self._batch_reader, None
+        if reader is not None:
+            reader.stop()
+            self._retired_batch_readers.append(reader)
+            reader.finished.connect(lambda: self._dispose_batch_reader(reader))
+
+    def stop_batch_reader(self) -> None:
+        reader = self._batch_reader
+        self._clear_batch_reader_only()
+        if reader is not None:
+            reader.wait(500)
+
+    def _choose_history(self, title):
+        try:
+            batches = list_batches(cache_root(self._project_config))
+        except OSError as exc:
+            QMessageBox.warning(self, "缓存错误", str(exc))
+            return None
+        if not batches:
+            QMessageBox.information(self, "提示", "没有可用的历史结果")
+            return None
+        labels = [f"{path.name}（{len(data['images'])} 张）" for path, data in batches]
+        label, ok = QInputDialog.getItem(self, title, "选择批次:", labels, 0, False)
+        return batches[labels.index(label)] if ok and label in labels else None
+
+    def _open_batch_history(self) -> None:
+        if self._check_model_busy():
+            return
+        batch = self._choose_history("历史结果")
+        if batch:
+            self._open_batch(*batch)
+
+    def _delete_batch_history(self) -> None:
+        if self._check_model_busy():
+            return
+        batch = self._choose_history("清理缓存")
+        if not batch:
+            return
+        path, _ = batch
+        if QMessageBox.question(self, "确认清理", f"删除缓存 {path.name}？") != QMessageBox.StandardButton.Yes:
+            return
+        if self._batch_path == path:
+            self._clear_batch()
+        try:
+            delete_batch(cache_root(self._project_config), path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "缓存清理失败", str(exc))
+
+    def _on_batch_error(self, message: str) -> None:
+        self._clear_batch()
+        self.result_label.setText("图片预处理失败")
+        QMessageBox.warning(self, "警告", f"图片预处理出错:\n{message}")
+
+    def _on_batch_finished(self) -> None:
+        self._batch_predict_worker = None
+        self.stop_btn.setEnabled(False)
+        self._set_model_state(self.STATE_IDLE)
+
+    def _go_to_batch_image(self, number: int) -> None:
+        if self._batch_cache and 1 <= number <= len(self._batch_cache):
+            self._batch_index = number - 1
+            self._show_batch_image()
+
+    def _show_batch_image(self) -> None:
+        if not self._batch_cache:
+            return
+        if self._batch_reader is None:
+            self._batch_reader = _BatchReadWorker(self._batch_path, self._batch_cache)
+            self._batch_reader.result_signal.connect(self._on_batch_image_read)
+            self._batch_reader.start()
+        self._batch_reader.request(self._batch_index)
+        self.det_count_label.setText(f"检测数量: {self._batch_cache[self._batch_index]['count']}")
+        self.fps_label.setText(f"图片: {self._batch_index + 1}/{len(self._batch_cache)}")
+        for control in (self.batch_slider, self.batch_number):
+            control.blockSignals(True)
+            control.setValue(self._batch_index + 1)
+            control.blockSignals(False)
+
+    def _on_batch_image_read(self, index, image, error) -> None:
+        if self.sender() is not self._batch_reader or index != self._batch_index:
+            return
+        if error:
+            self.result_label.setText(f"缓存图片读取失败: {error}")
+        else:
+            self._display_np_image(image)
+
+    def keyPressEvent(self, event) -> None:
+        if self._batch_cache and not self.batch_number.hasFocus():
+            if event.key() == Qt.Key.Key_Up:
+                self._prev_batch_image()
+                return
+            if event.key() == Qt.Key.Key_Down:
+                self._next_batch_image()
+                return
+        super().keyPressEvent(event)
 
     def _prev_batch_image(self) -> None:
         if self._batch_index > 0:
@@ -647,6 +839,7 @@ class TestWidget(QWidget):
         if self._check_model_busy():
             return
         self._on_stop()
+        self._clear_batch()
         self._batch_images = []
         self._batch_index = 0
         self.prev_btn.setVisible(False)
@@ -690,6 +883,7 @@ class TestWidget(QWidget):
         if self._check_model_busy():
             return
         self._on_stop()
+        self._clear_batch()
         self._batch_images = []
         self._batch_index = 0
         self.prev_btn.setVisible(False)
@@ -791,6 +985,10 @@ class TestWidget(QWidget):
                 )
 
     def _on_stop(self) -> None:
+        if self._batch_predict_worker is not None:
+            self._clear_batch()
+            self.result_label.setText("图片预处理已取消")
+            return
         self.timer.stop()
         self._stop_inference_worker()
         if self.cap is not None:
@@ -819,11 +1017,15 @@ class TestWidget(QWidget):
             self._validate_worker,
             self._export_worker,
             self._image_predict_worker,
+            self._batch_predict_worker,
+            self._batch_reader,
+            *self._retired_batch_readers,
         ]
         return any(worker is not None and worker.isRunning() for worker in workers)
 
     def request_stop_background_workers(self) -> None:
         self._on_stop()
+        self._clear_batch_reader_only()
         for worker in (self._validate_worker, self._export_worker, self._image_predict_worker):
             if worker is not None:
                 worker.request_stop()
@@ -992,6 +1194,7 @@ class TestWidget(QWidget):
                     self.model_path_edit.setText(exported_path)
                     success_load = self.predictor.load_model(exported_path, task=task)
                     if success_load:
+                        self._clear_batch()
                         info = self.predictor.get_model_info()
                         model_task = info.get("task", "unknown")
                         names = info.get("class_names", [])
@@ -1019,6 +1222,7 @@ class TestWidget(QWidget):
                     self.model_path_edit.setText(exported_path)
                     success_load = self.predictor.load_model(exported_path, task=task)
                     if success_load:
+                        self._clear_batch()
                         info = self.predictor.get_model_info()
                         model_task = info.get("task", "unknown")
                         names = info.get("class_names", [])

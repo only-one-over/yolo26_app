@@ -70,6 +70,7 @@ class ProjectManager:
         (project_path / "models").mkdir(exist_ok=True)
         (project_path / "runs").mkdir(exist_ok=True)
         (project_path / "images").mkdir(exist_ok=True)
+        (project_path / "inference").mkdir(exist_ok=True)
 
         classes_file = project_path / CLASSES_FILENAME
         classes_file.touch(exist_ok=True)

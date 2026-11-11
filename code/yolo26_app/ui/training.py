@@ -164,6 +164,7 @@ class TrainWidget(QWidget):
         self._csv_timer.setInterval(5000)
         self._csv_timer.timeout.connect(self._refresh_curves)
         self._current_save_dir: Optional[Path] = None
+        self._curves_file_signature = None
         self._pending_scroll_y: Optional[int] = None
         self._scroll_animated: bool = False
 
@@ -885,6 +886,7 @@ class TrainWidget(QWidget):
         self.stop_btn.setEnabled(True)
         self._set_form_enabled(False)
         self._current_save_dir = None
+        self._curves_file_signature = None
         self._csv_timer.stop()
         self._trainer.start()
 
@@ -1158,9 +1160,17 @@ class TrainWidget(QWidget):
         if self._current_save_dir is None:
             return
         csv_path = self._current_save_dir / "results.csv"
+        try:
+            stat = csv_path.stat()
+        except OSError:
+            return
+        signature = (str(csv_path), stat.st_mtime_ns, stat.st_size)
+        if signature == self._curves_file_signature:
+            return
         columns = parse_results_csv(csv_path)
         if not columns:
             return
+        self._curves_file_signature = signature
         epochs = columns.get("epoch", list(range(1, len(next(iter(columns.values()))) + 1)))
         # Loss 曲线
         self.loss_plot.clear()

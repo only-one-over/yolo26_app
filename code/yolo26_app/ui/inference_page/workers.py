@@ -1,10 +1,15 @@
+import json
+import shutil
+from collections import OrderedDict
 from typing import Optional
 
+import cv2
 import numpy as np
 from PyQt6.QtCore import QMutex, QObject, QThread, QWaitCondition, pyqtSignal
 
 from yolo26_app.core.logger import get_logger
 from yolo26_app.core.predictor import YOLOPredictor
+from yolo26_app.ui.inference_page.cache import create_batch
 
 logger = get_logger(__name__)
 
@@ -93,6 +98,123 @@ class _ExportWorker(QThread):
         except Exception as e:
             if not self._stop_flag:
                 self.error_signal.emit(str(e))
+
+
+class _BatchPredictWorker(QThread):
+    progress_signal = pyqtSignal(int)
+    done_signal = pyqtSignal(object)
+    error_signal = pyqtSignal(str)
+    stop_status_signal = pyqtSignal(str)
+
+    def __init__(self, predictor, paths, conf, iou, cache_root, **kwargs):
+        super().__init__()
+        self.predictor, self.paths = predictor, paths
+        self.conf, self.iou, self.kwargs = conf, iou, kwargs
+        self.cache_root = cache_root
+        self._stop_flag = False
+
+    def request_stop(self):
+        self._stop_flag = True
+        self.stop_status_signal.emit("已请求停止，正在等待当前图片处理完成。")
+
+    def run(self):
+        batch = None
+        completed = False
+        try:
+            batch = create_batch(self.cache_root)
+            items = []
+            for index, path in enumerate(self.paths, 1):
+                if self._stop_flag:
+                    return
+                annotated, results = self.predictor.predict_image(
+                    path, conf=self.conf, iou=self.iou, **self.kwargs
+                )
+                if annotated is None or not annotated.size:
+                    raise ValueError(f"图片读取或推理失败: {path}")
+                ok, encoded = cv2.imencode('.png', annotated)
+                if not ok:
+                    raise ValueError(f"无法缓存图片: {path}")
+                try:
+                    count = len(results.boxes) if results is not None else 0
+                except (TypeError, AttributeError):
+                    count = 0
+                filename = f"{index:06d}.png"
+                (batch / filename).write_bytes(encoded.tobytes())
+                items.append({"source": path, "file": filename, "count": count})
+                self.progress_signal.emit(index)
+            if self._stop_flag:
+                return
+            manifest = {"created_at": batch.name, "model": str(getattr(self.predictor, "model_path", "")),
+                        "parameters": {"conf": self.conf, "iou": self.iou, **self.kwargs}, "images": items}
+            with (batch / "manifest.json").open("w", encoding="utf-8") as stream:
+                json.dump(manifest, stream, ensure_ascii=False)
+            if not self._stop_flag:
+                completed = True
+                self.done_signal.emit((batch, manifest))
+        except Exception as exc:
+            if not self._stop_flag:
+                self.error_signal.emit(str(exc))
+        finally:
+            if batch is not None and not completed:
+                try:
+                    shutil.rmtree(batch)
+                except OSError as exc:
+                    self.error_signal.emit(f"清理未完成缓存失败: {batch}: {exc}")
+
+
+class _BatchReadWorker(QThread):
+    result_signal = pyqtSignal(int, object, str)
+
+    def __init__(self, batch, items):
+        super().__init__()
+        self.batch, self.items = batch, items
+        self._mutex = QMutex()
+        self._condition = QWaitCondition()
+        self._requested = None
+        self._stopped = False
+
+    def request(self, index):
+        self._mutex.lock()
+        self._requested = index
+        self._condition.wakeOne()
+        self._mutex.unlock()
+
+    def stop(self):
+        self._mutex.lock()
+        self._stopped = True
+        self._condition.wakeOne()
+        self._mutex.unlock()
+
+    def run(self):
+        cache = OrderedDict()
+        while True:
+            self._mutex.lock()
+            while self._requested is None and not self._stopped:
+                self._condition.wait(self._mutex)
+            if self._stopped:
+                self._mutex.unlock()
+                return
+            index, self._requested = self._requested, None
+            self._mutex.unlock()
+            for current in (index, index - 1, index + 1):
+                if not 0 <= current < len(self.items):
+                    continue
+                try:
+                    if current not in cache:
+                        path = self.batch / self.items[current]["file"]
+                        image = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR)
+                        if image is None:
+                            raise ValueError("图片损坏或无法解码")
+                        cache[current] = image
+                        while len(cache) > 3:
+                            cache.popitem(last=False)
+                    else:
+                        cache.move_to_end(current)
+                    if current == index:
+                        self.result_signal.emit(index, cache[current], "")
+                except Exception as exc:
+                    if current == index:
+                        self.result_signal.emit(index, None, f"{self.items[current]['file']}: {exc}")
 
 
 class _ImagePredictWorker(QThread):

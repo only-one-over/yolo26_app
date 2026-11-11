@@ -4,7 +4,7 @@ import random
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -13,6 +13,7 @@ import yaml
 from yolo26_app.core.annotation_canvas import AnnotationItem
 from yolo26_app.core.config import ClassItem
 from yolo26_app.core.logger import get_logger
+from yolo26_app.core.utils.common import imread_unicode
 
 logger = get_logger(__name__)
 
@@ -26,7 +27,24 @@ class YOLOExporter:
         train_ratio: float = 0.8,
         task: str = "detect",
         flip_idx: Optional[List[int]] = None,
+        progress: Optional[Callable[[int, int], None]] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
     ) -> Tuple[str, Dict]:
+        total = len(annotations_dict)
+        processed_count = 0
+
+        def check_cancelled() -> None:
+            if cancelled is not None and cancelled():
+                raise InterruptedError("导出已取消")
+
+        def advance() -> None:
+            nonlocal processed_count
+            processed_count += 1
+            if progress is not None:
+                progress(processed_count, total)
+            check_cancelled()
+
+        check_cancelled()
         # Pre-export validation
         def _validate_annotations(
             annotations_dict: Dict[str, List[AnnotationItem]],
@@ -55,6 +73,7 @@ class YOLOExporter:
             has_valid_annotation = False
 
             for img_path_str, anns in annotations_dict.items():
+                check_cancelled()
                 img_path = Path(img_path_str)
 
                 # Validate image extension
@@ -109,12 +128,6 @@ class YOLOExporter:
 
         out = Path(output_dir)
 
-        # classify 任务使用目录结构导出，不使用 YOLO label 格式
-        if task == "classify":
-            return YOLOExporter._export_classify_dataset(
-                annotations_dict, classes, out, train_ratio
-            )
-
         # 其他任务使用标准 YOLO 格式
         # 非空保护逻辑：若目标目录已存在且非空，则重定向到带时间戳的子目录（保持原语义）
         if out.exists():
@@ -125,17 +138,28 @@ class YOLOExporter:
                 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                 out = out / f"dataset_{timestamp}"
 
+        out.parent.mkdir(parents=True, exist_ok=True)
         # 在目标目录同级创建临时目录（隐藏目录，以 "." 开头），所有写入先进入临时目录，
         # 全部完成后再原子重命名为目标目录，避免中途中断损坏已有数据
         tmp_dir = Path(
             tempfile.mkdtemp(
                 prefix=f".{Path(output_dir).name}_tmp_",
-                dir=Path(output_dir).parent,
+                dir=out.parent,
             )
         )
         logger.info("开始导出到临时目录 %s", tmp_dir)
 
         try:
+            if task == "classify":
+                _, stats = YOLOExporter._export_classify_dataset(
+                    annotations_dict, classes, tmp_dir, train_ratio,
+                    advance=advance, check_cancelled=check_cancelled,
+                    final_out=out,
+                )
+                check_cancelled()
+                YOLOExporter._commit_export(tmp_dir, out)
+                return str(out / "data.yaml"), stats
+
             dirs = {
                 "train_img": tmp_dir / "images" / "train",
                 "val_img": tmp_dir / "images" / "val",
@@ -161,6 +185,8 @@ class YOLOExporter:
                 nonlocal skipped_count
                 processed = 0
                 for img_path_str in paths:
+                    check_cancelled()
+                    advance()
                     img_path = Path(img_path_str)
                     if not img_path.exists():
                         continue
@@ -170,10 +196,7 @@ class YOLOExporter:
                         skipped_count += 1
                         continue
 
-                    dest_img = img_dir / img_path.name
-                    shutil.copy2(str(img_path), str(dest_img))
-
-                    img = cv2.imread(str(img_path))
+                    img = imread_unicode(str(img_path))
                     if img is None:
                         skipped_count += 1
                         continue
@@ -308,6 +331,8 @@ class YOLOExporter:
                         skipped_count += 1
                         continue
 
+                    dest_img = img_dir / img_path.name
+                    shutil.copy2(str(img_path), str(dest_img))
                     label_path.write_text("\n".join(lines), encoding="utf-8")
                     processed += 1
                 return processed
@@ -353,13 +378,8 @@ class YOLOExporter:
 
             # 全部写入完成，处理目标目录并原子重命名
             # os.replace 在 Windows 上要求目标目录不存在；若目标已存在（仅可能为空目录）先移除
-            if out.exists() and out.is_dir():
-                try:
-                    out.rmdir()
-                except OSError:
-                    shutil.rmtree(out, ignore_errors=True)
-            out.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(str(tmp_dir), str(out))
+            check_cancelled()
+            YOLOExporter._commit_export(tmp_dir, out)
             logger.info("导出完成,重命名为 %s", out)
         finally:
             # 中途中断（异常）时清理临时目录，避免残留
@@ -369,11 +389,26 @@ class YOLOExporter:
         return str(out / "data.yaml"), {"train_count": train_count, "val_count": val_count, "skipped_count": skipped_count}
 
     @staticmethod
+    def _commit_export(tmp_dir: Path, out: Path) -> None:
+        if out.exists():
+            if not out.is_dir():
+                raise FileExistsError(f"导出目标已存在: {out}")
+            try:
+                out.rmdir()
+            except OSError as exc:
+                raise FileExistsError(f"导出目标不为空或无法删除: {out}") from exc
+        # Windows os.rename refuses to replace any concurrently created destination.
+        os.rename(str(tmp_dir), str(out))
+
+    @staticmethod
     def _export_classify_dataset(
         annotations_dict: Dict[str, List[AnnotationItem]],
         classes: List[ClassItem],
         out: Path,
         train_ratio: float = 0.8,
+        advance: Optional[Callable[[], None]] = None,
+        check_cancelled: Optional[Callable[[], None]] = None,
+        final_out: Optional[Path] = None,
     ) -> Tuple[str, Dict]:
         """
         classify 任务使用目录结构导出：
@@ -381,11 +416,6 @@ class YOLOExporter:
         - val/<class_name>/<image_files>
         不生成 labels 目录和 .txt 文件
         """
-        if out.exists():
-            if any(out.iterdir()):
-                from datetime import datetime
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                out = out / f"dataset_{timestamp}"
         out.mkdir(parents=True, exist_ok=True)
 
         # 创建 train 和 val 目录
@@ -426,6 +456,10 @@ class YOLOExporter:
             nonlocal skipped_count
             processed = 0
             for img_path_str in paths:
+                if check_cancelled is not None:
+                    check_cancelled()
+                if advance is not None:
+                    advance()
                 img_path = Path(img_path_str)
                 if not img_path.exists():
                     skipped_count += 1
@@ -462,7 +496,7 @@ class YOLOExporter:
 
         # 写入 data.yaml
         yaml_content = {
-            "path": str(out.resolve()),
+            "path": str((final_out or out).resolve()),
             "train": "train",
             "val": "val",
             "nc": len(classes),

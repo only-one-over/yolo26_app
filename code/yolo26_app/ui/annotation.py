@@ -51,12 +51,15 @@ from PyQt6.QtWidgets import (
     QDoubleSpinBox,
 )
 
-from yolo26_app.core.annotation_canvas import AnnotationScene, AnnotationView, AnnotationItem
+from yolo26_app.core.annotation_canvas import AnnotationScene, AnnotationView, AnnotationItem, _clone_annotation
 from yolo26_app.core.config import ClassItem, ProjectConfig
 from yolo26_app.core.label_manager import LabelManager
 from yolo26_app.core.logger import get_logger
 from yolo26_app.core.media_index import MediaIndex
 from yolo26_app.core.persistence import write_json_atomic
+from yolo26_app.core.annotation_journal import (
+    append_record, clear_journal, recover_partial_tail, replay_journal,
+)
 
 if TYPE_CHECKING:
     from yolo26_app.core.auto_annotator import SAMAnnotator
@@ -546,6 +549,52 @@ class _ImageLoadWorker(QThread):
         self.image_ready.emit(self._image_path, image)
 
 
+class _AnnotationJournalWorker(QThread):
+    def __init__(self, path, record):
+        super().__init__()
+        self.path = path
+        self.record = record
+        self.error = None
+
+    def run(self):
+        try:
+            append_record(self.path, self.record)
+        except Exception as exc:
+            self.error = exc
+
+
+class _DatasetExportWorker(QThread):
+    result = pyqtSignal(object, str)
+    progress = pyqtSignal(int, int)
+    cancelled = pyqtSignal()
+
+    def __init__(self, annotations, classes, output_dir, task, flip_idx):
+        super().__init__()
+        self.annotations = annotations
+        self.classes = classes
+        self.output_dir = output_dir
+        self.task = task
+        self.flip_idx = flip_idx
+
+    def run(self):
+        try:
+            from yolo26_app.core.yolo_exporter import YOLOExporter
+
+            _, stats = YOLOExporter.export_dataset(
+                self.annotations, self.classes, self.output_dir,
+                task=self.task, flip_idx=self.flip_idx,
+                progress=self.progress.emit, cancelled=self.isInterruptionRequested,
+            )
+            self.result.emit(stats, "")
+        except InterruptedError:
+            self.cancelled.emit()
+        except Exception as exc:
+            self.result.emit(None, str(exc))
+
+    def stop(self):
+        self.requestInterruption()
+
+
 class _MediaImportWorker(QThread):
     progress_signal = pyqtSignal(int, int, str)
     done_signal = pyqtSignal(object, object, int, object, bool)
@@ -772,13 +821,23 @@ class AnnotateWidget(QWidget):
         self._image_load_worker: Optional[_ImageLoadWorker] = None
         self._pending_image_path = ""
         self._media_import_worker: Optional[_MediaImportWorker] = None
+        self._export_worker: Optional[_DatasetExportWorker] = None
+        self._export_progress: Optional[QProgressDialog] = None
+        self._export_snapshot = None
         self._media_import_progress: Optional[QProgressDialog] = None
         self._current_pixmap_item = None
         self._download_worker = None
+        self._journal_worker = None
+        self._journal_seq = 0
+        self._journal_dirty_paths = set()
+        self._journal_list_dirty = False
+        self._journal_inflight_paths = set()
+        self._journal_inflight_list = False
+        self._journal_error = None
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setSingleShot(True)
         self._autosave_timer.setInterval(1500)
-        self._autosave_timer.timeout.connect(self._save_annotations_to_project)
+        self._autosave_timer.timeout.connect(self._queue_annotation_journal)
 
         self._setup_ui()
         self._connect_signals()
@@ -1083,7 +1142,7 @@ class AnnotateWidget(QWidget):
         self._delete_shortcut.setAutoRepeat(False)
         self._delete_shortcut.activated.connect(self._delete_selected)
 
-        # 工具切换快捷键:R=矩形 / P=多边形 / O=OBB / K=关键点 / S=选择
+        # 工具切换快捷键:R=矩形 / P=多边形 / O=OBB / K=关键点 / S=SAM / A=选择
         self._rect_tool_shortcut = QShortcut(QKeySequence("R"), self)
         self._rect_tool_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._rect_tool_shortcut.activated.connect(lambda: self._set_tool("rect"))
@@ -1100,9 +1159,20 @@ class AnnotateWidget(QWidget):
         self._keypoint_tool_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._keypoint_tool_shortcut.activated.connect(lambda: self._set_tool("keypoint"))
 
-        self._select_tool_shortcut = QShortcut(QKeySequence("S"), self)
+        self._sam_tool_shortcut = QShortcut(QKeySequence("S"), self)
+        self._sam_tool_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._sam_tool_shortcut.activated.connect(self._sam_annotate)
+
+        self._select_tool_shortcut = QShortcut(QKeySequence("A"), self)
         self._select_tool_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._select_tool_shortcut.activated.connect(lambda: self._set_tool("select"))
+
+        self._previous_image_shortcut = QShortcut(QKeySequence("Up"), self._view)
+        self._previous_image_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._previous_image_shortcut.activated.connect(self._go_to_previous_image)
+        self._canvas_next_image_shortcut = QShortcut(QKeySequence("Down"), self._view)
+        self._canvas_next_image_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._canvas_next_image_shortcut.activated.connect(self._go_to_next_image)
 
     def _on_annotations_changed(self) -> None:
         self._save_current_annotations()
@@ -1115,7 +1185,88 @@ class AnnotateWidget(QWidget):
     def flush_autosave(self) -> None:
         self._autosave_timer.stop()
         self._save_current_annotations()
-        self._save_annotations_to_project()
+        config = self._current_project_config()
+        if config is None:
+            return
+        self._wait_annotation_journal()
+        self._queue_annotation_journal()
+        self._wait_annotation_journal()
+        if not self._save_annotations_to_project(force=True):
+            raise OSError("无法保存标注快照")
+        try:
+            clear_journal(Path(config.project_path) / "annotations.journal")
+        except OSError as exc:
+            logger.warning("清理已合并标注日志失败: %s", exc)
+
+    def _finish_annotation_journal(self) -> None:
+        worker = self._journal_worker
+        if worker is None or worker.isRunning():
+            return
+        self._journal_worker = None
+        if worker.error is not None:
+            self._journal_error = worker.error
+            self._journal_dirty_paths.update(self._journal_inflight_paths)
+            self._journal_list_dirty |= self._journal_inflight_list
+            logger.error("标注增量保存失败: %s", worker.error)
+            window = self.window()
+            if hasattr(window, "statusbar"):
+                window.statusbar.showMessage("标注保存失败，请检查磁盘并重新打开项目", 0)
+        else:
+            self._journal_seq = worker.record["seq"]
+        self._journal_inflight_paths = set()
+        self._journal_inflight_list = False
+        worker.deleteLater()
+        if self._journal_error is None and (self._journal_dirty_paths or self._journal_list_dirty):
+            self._autosave_timer.start()
+
+    def _wait_annotation_journal(self) -> None:
+        if self._journal_worker is not None:
+            self._journal_worker.wait()
+            self._finish_annotation_journal()
+        if self._journal_error is not None:
+            raise OSError(f"标注增量保存失败: {self._journal_error}")
+
+    def _queue_annotation_journal(self) -> None:
+        config = self._current_project_config()
+        if config is None or self._journal_error is not None:
+            return
+        if self._journal_worker is not None:
+            return
+        project_path = config.project_path
+        def relative(path):
+            return os.path.relpath(path, project_path) if path and os.path.isabs(path) else path
+
+        dirty = set(self._journal_dirty_paths)
+        changes = {}
+        for path in dirty:
+            if path not in self._annotations_dict:
+                continue
+            items = []
+            for ann in self._annotations_dict[path]:
+                item = {"class_index": ann.class_index, "item_type": ann.item_type}
+                if ann.item_type in ("rect", "obb") and ann.rect is not None:
+                    item["rect"] = [ann.rect.x(), ann.rect.y(), ann.rect.width(), ann.rect.height()]
+                if ann.item_type == "obb":
+                    item["angle"] = ann.angle
+                if ann.item_type == "polygon" and ann.polygon is not None:
+                    item["polygon"] = [[p.x(), p.y()] for p in ann.polygon]
+                if ann.keypoints:
+                    item["keypoints"] = [[p.x(), p.y()] for p in ann.keypoints]
+                items.append(item)
+            changes[relative(path)] = items
+        record = {"seq": self._journal_seq + 1, "annotations": changes,
+                  "current_image_path": relative(self._current_image_path)}
+        list_dirty = self._journal_list_dirty
+        if list_dirty:
+            record["image_list"] = [relative(p) for p in self._image_list]
+        self._journal_dirty_paths.difference_update(dirty)
+        self._journal_list_dirty = False
+        self._journal_inflight_paths = dirty
+        self._journal_inflight_list = list_dirty
+        worker = _AnnotationJournalWorker(Path(project_path) / "annotations.journal", record)
+        self._journal_worker = worker
+        worker.finished.connect(self._finish_annotation_journal)
+        worker.start()
 
     def _background_workers(self) -> List[QThread]:
         workers = [
@@ -1128,6 +1279,7 @@ class AnnotateWidget(QWidget):
             self._dino_worker,
             self._download_worker,
             self._media_index_worker,
+            self._export_worker,
         ]
         return [worker for worker in workers if worker is not None]
 
@@ -1188,6 +1340,13 @@ class AnnotateWidget(QWidget):
             event.ignore()
             return
         super().closeEvent(event)
+
+    def _go_to_previous_image(self) -> None:
+        if QApplication.activeModalWidget() is not None:
+            return
+        row = self._image_list_widget.currentRow()
+        if row > 0:
+            self._image_list_widget.setCurrentRow(row - 1)
 
     def _go_to_next_image(self) -> None:
         if QApplication.activeModalWidget() is not None:
@@ -1258,6 +1417,7 @@ class AnnotateWidget(QWidget):
 
         self._scene.clear_annotations()
         self._annotations_dict[self._current_image_path] = []
+        self._journal_dirty_paths.add(self._current_image_path)
         self._schedule_autosave()
 
     def _copy_to_project_images(self, src_path: str) -> str:
@@ -1610,6 +1770,7 @@ class AnnotateWidget(QWidget):
         if image_path in self._image_list:
             return False
         self._image_list.append(image_path)
+        self._journal_list_dirty = True
         self._annotations_dict.setdefault(image_path, [])
         self._add_image_item(image_path)
         return True
@@ -1836,6 +1997,7 @@ class AnnotateWidget(QWidget):
     def _save_current_annotations(self) -> None:
         if self._current_image_path:
             self._annotations_dict[self._current_image_path] = self._scene.get_annotations()
+            self._journal_dirty_paths.add(self._current_image_path)
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Up:
@@ -1880,6 +2042,7 @@ class AnnotateWidget(QWidget):
         self._save_current_annotations()
         self._image_list.clear()
         self._annotations_dict.clear()
+        self._journal_list_dirty = True
         self._thumbnail_rows.clear()
         self._current_image_path = ""
         self._image_list_widget.clear()
@@ -1887,7 +2050,7 @@ class AnnotateWidget(QWidget):
         self._current_pixmap_item = None
         self._scene.clear()
         self._scene.setSceneRect(QRectF())
-        self._save_annotations_to_project(force=True)
+        self.flush_autosave()
         config = self._current_project_config()
         if config is not None:
             try:
@@ -2197,6 +2360,7 @@ class AnnotateWidget(QWidget):
     def _on_dino_done(self, annotations) -> None:
         self._scene.load_annotations(annotations)
         self._annotations_dict[self._current_image_path] = annotations
+        self._journal_dirty_paths.add(self._current_image_path)
         self._schedule_autosave()
         window = self.window()
         if hasattr(window, "statusbar"):
@@ -2293,6 +2457,7 @@ class AnnotateWidget(QWidget):
             self._batch_progress = None
         for img_path, anns in results_dict.items():
             self._annotations_dict[img_path] = anns
+            self._journal_dirty_paths.add(img_path)
         if self._current_image_path in self._annotations_dict:
             self._scene.clear_annotations()
             for ann in self._annotations_dict[self._current_image_path]:
@@ -2320,6 +2485,12 @@ class AnnotateWidget(QWidget):
         return f"dataset{i}"
 
     def _export_dataset(self) -> None:
+        if (getattr(self, "_export_worker", None) is not None
+                or getattr(self, "_export_snapshot", None) is not None):
+            return
+        if isinstance(self, AnnotateWidget) and self.has_running_background_workers():
+            QMessageBox.warning(self, "导出", "请等待其他标注任务完成后再导出数据集")
+            return
         self._save_current_annotations()
         classes = self._label_manager.get_all_classes()
         if not classes:
@@ -2335,7 +2506,11 @@ class AnnotateWidget(QWidget):
             datasets_dir.mkdir(parents=True, exist_ok=True)
             default_name = self._generate_default_dataset_name(datasets_dir)
             name, ok = QInputDialog.getText(
-                self, "导出数据集", "请输入数据集名称:", QLineEdit.Normal, default_name
+                self,
+                "导出数据集",
+                "请输入数据集名称:",
+                QLineEdit.EchoMode.Normal,
+                default_name,
             )
             if not ok or not name.strip():
                 return
@@ -2427,16 +2602,88 @@ class AnnotateWidget(QWidget):
                     else:
                         flip_idx = None  # 用户取消，不配置 flip_idx
 
-        try:
-            from yolo26_app.core.yolo_exporter import YOLOExporter
+        self._export_progress = QProgressDialog("正在准备标注快照...", "取消", 0, len(self._annotations_dict), self)
+        self._export_progress.setWindowTitle("导出数据集")
+        self._export_progress.setWindowModality(Qt.WindowModality.WindowModal)
+        self._export_progress.setAutoClose(False)
+        self._export_progress.setAutoReset(False)
+        self._export_snapshot = {
+            "items": iter(self._annotations_dict.items()), "annotations": {},
+            "classes": list(classes), "output_dir": output_dir,
+            "task": task, "flip_idx": flip_idx, "count": 0,
+        }
+        self._export_progress.canceled.connect(self._cancel_dataset_export)
+        self._export_progress.show()
+        QTimer.singleShot(0, self._prepare_export_snapshot)
 
-            yaml_path, stats = YOLOExporter.export_dataset(
-                self._annotations_dict, classes, output_dir, task=task, flip_idx=flip_idx
-            )
-            msg = f"导出完成!\n训练集: {stats['train_count']} 张\n验证集: {stats['val_count']} 张\n跳过: {stats['skipped_count']} 张"
+    def _prepare_export_snapshot(self) -> None:
+        snapshot = self._export_snapshot
+        if snapshot is None:
+            return
+        try:
+            for _ in range(50):
+                path, anns = next(snapshot["items"])
+                snapshot["annotations"][path] = [_clone_annotation(ann) for ann in anns]
+                snapshot["count"] += 1
+        except StopIteration:
+            self._export_snapshot = None
+            self._start_dataset_export(snapshot)
+            return
+        except Exception as exc:
+            self._export_snapshot = None
+            self._on_dataset_export_result(None, str(exc))
+            return
+        if self._export_progress is not None:
+            self._export_progress.setValue(snapshot["count"])
+        QTimer.singleShot(0, self._prepare_export_snapshot)
+
+    def _start_dataset_export(self, snapshot) -> None:
+        self._export_worker = _DatasetExportWorker(
+            snapshot["annotations"], snapshot["classes"], snapshot["output_dir"],
+            snapshot["task"], snapshot["flip_idx"],
+        )
+        self._export_progress.setLabelText("正在导出数据集...")
+        self._export_progress.setValue(0)
+        self._export_worker.progress.connect(self._on_dataset_export_progress)
+        self._export_worker.cancelled.connect(self._on_dataset_export_cancelled)
+        self._export_worker.result.connect(self._on_dataset_export_result)
+        self._export_worker.finished.connect(self._on_dataset_export_finished)
+        self._export_worker.finished.connect(self._export_worker.deleteLater)
+        self._export_worker.start()
+
+    def _cancel_dataset_export(self) -> None:
+        if self._export_snapshot is not None:
+            self._export_snapshot = None
+            self._on_dataset_export_cancelled()
+        elif self._export_worker is not None:
+            self._export_worker.stop()
+
+    def _on_dataset_export_progress(self, current: int, total: int) -> None:
+        if self._export_progress is not None:
+            self._export_progress.setMaximum(total)
+            self._export_progress.setValue(current)
+
+    def _on_dataset_export_cancelled(self) -> None:
+        if self._export_progress is not None:
+            self._export_progress.close()
+            self._export_progress = None
+        window = self.window()
+        if hasattr(window, "statusbar"):
+            window.statusbar.showMessage("数据集导出已取消", 5000)
+
+    def _on_dataset_export_result(self, stats, error: str) -> None:
+        if self._export_progress is not None:
+            self._export_progress.close()
+            self._export_progress = None
+        if error:
+            QMessageBox.critical(self, "导出失败", error)
+        else:
+            msg = (f"导出完成!\n训练集: {stats['train_count']} 张"
+                   f"\n验证集: {stats['val_count']} 张\n跳过: {stats['skipped_count']} 张")
             QMessageBox.information(self, "导出成功", msg)
-        except Exception as e:
-            QMessageBox.critical(self, "导出失败", str(e))
+
+    def _on_dataset_export_finished(self) -> None:
+        self._export_worker = None
 
     def load_project_classes(self, classes: List[ClassItem]) -> None:
         for c in classes:
@@ -2453,6 +2700,10 @@ class AnnotateWidget(QWidget):
         self._current_image_path = ""
         self._image_list.clear()
         self._annotations_dict.clear()
+        self._journal_seq = 0
+        self._journal_error = None
+        self._journal_dirty_paths.clear()
+        self._journal_list_dirty = False
         self._thumbnail_rows.clear()
         self._first_thumbnail_recorded = False
         self._pending_list_paths.clear()
@@ -2569,6 +2820,7 @@ class AnnotateWidget(QWidget):
             "image_list": [os.path.relpath(p, project_path) if os.path.isabs(p) else p for p in self._image_list],
             "annotations": serialized,
             "current_image_path": os.path.relpath(self._current_image_path, project_path) if self._current_image_path and os.path.isabs(self._current_image_path) else self._current_image_path,
+            "journal_seq": self._journal_seq,
         }
         annotations_path = ProjectManager.get_annotations_path(config)
         # 备份上一版 annotations.json 为 annotations.bak.json
@@ -2595,13 +2847,19 @@ class AnnotateWidget(QWidget):
             return
         project_path = config.project_path
         annotations_path = ProjectManager.get_annotations_path(config)
-        if not annotations_path.exists():
-            return
         try:
-            with open(annotations_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (json.JSONDecodeError, OSError):
-            return
+            if annotations_path.exists():
+                with open(annotations_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            else:
+                data = {}
+            journal_path = Path(project_path) / "annotations.journal"
+            if recover_partial_tail(journal_path):
+                logger.warning("标注日志末尾不完整，原文件已备份并恢复完整记录")
+            data, self._journal_seq = replay_journal(data, journal_path)
+        except (json.JSONDecodeError, OSError, ValueError, RuntimeError) as exc:
+            self._journal_error = exc
+            raise RuntimeError(f"读取标注失败，已停止自动保存: {exc}") from exc
         image_list = data.get("image_list", [])
         # 相对路径还原为绝对路径，绝对路径直接用（老项目兼容）
         restored_list = []

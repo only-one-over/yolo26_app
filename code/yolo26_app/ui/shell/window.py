@@ -333,14 +333,13 @@ class MainWindow(QMainWindow):
     def _set_project_config(self, config: ProjectConfig) -> None:
         # 注意：调用方（_on_workspace_changed / _restore_app_state）负责在切换前
         # 调用 flush_autosave 保存旧数据，此处不再重复保存以避免双重写入。
+        if self.current_project_config is not None and self.annotate_widget is not None:
+            self.annotate_widget.flush_autosave()
         self.current_project_config = config
         self.setWindowTitle(f"YOLO26 App - {config.project_name}")
         annotate_widget = self._ensure_widget(0)
         if annotate_widget is not None:
-            try:
-                self.annotate_widget.set_project_config(config)
-            except Exception:
-                pass
+            self.annotate_widget.set_project_config(config)
         if self.train_widget is not None:
             try:
                 self.train_widget.set_project_config(config)
@@ -437,6 +436,8 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(get_style("dark"))
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self.test_widget is not None and hasattr(self.test_widget, "stop_batch_reader"):
+            self.test_widget.stop_batch_reader()
         # 检查是否有后台任务正在运行
         if self._has_running_tasks():
             reply = QMessageBox.question(
@@ -459,7 +460,12 @@ class MainWindow(QMainWindow):
                 return
 
         if self.annotate_widget is not None:
-            self.annotate_widget.flush_autosave()
+            try:
+                self.annotate_widget.flush_autosave()
+            except Exception as exc:
+                QMessageBox.critical(self, "标注保存失败", str(exc))
+                event.ignore()
+                return
             # 停止标注页面的后台线程，避免 QThread 在 widget 销毁时仍在运行
             if not self.annotate_widget.stop_background_threads():
                 QMessageBox.warning(
@@ -767,8 +773,10 @@ class MainWindow(QMainWindow):
             if self.annotate_widget is not None:
                 try:
                     self.annotate_widget.flush_autosave()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    QMessageBox.critical(self, "标注保存失败", str(exc))
+                    self._rollback_workspace_combo(rollback_name)
+                    return
             # 使用默认工作区间(my_project/default/)
             from yolo26_app.core.paths import DEFAULT_PROJECT_DIR
             from yolo26_app.core.config import ProjectConfig
@@ -788,8 +796,10 @@ class MainWindow(QMainWindow):
         if self.annotate_widget is not None:
             try:
                 self.annotate_widget.flush_autosave()
-            except Exception:
-                pass
+            except Exception as exc:
+                QMessageBox.critical(self, "标注保存失败", str(exc))
+                self._rollback_workspace_combo(rollback_name)
+                return
         # 打开新工作区间
         try:
             config = ProjectManager.open_project(str(workspace_path))
