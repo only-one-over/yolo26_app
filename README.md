@@ -16,16 +16,16 @@
 
 从导入素材、检查标注，到训练模型和浏览推理结果，可参考[图文操作教程](docs/tutorial.md)。
 
-![图片目录推理结果与浏览控件](docs/images/tutorial/04-inference.png)
+![图片目录推理与结果浏览的动态预览](docs/images/tutorial/inference-preview.gif)
 
-录屏演示：
+上方为无声循环预览；以下完整录屏保留原音频，点击可查看或下载：
 
-- [导入素材与标注](docs/videos/01-import-and-annotation.mp4)
-- [浏览与检查标注](docs/videos/02-review-annotations.mp4)
-- [设置并开始训练](docs/videos/03-training.mp4)
-- [图片目录推理与浏览结果](docs/videos/04-inference.mp4)
+- **导入与标注**：[观看视频](docs/videos/01-import-and-annotation.mp4) — 导入素材、选择图片并查看标注。
+- **检查标注**：[观看视频](docs/videos/02-review-annotations.mp4) — 切换图片并核对标注区域。
+- **模型训练**：[观看视频](docs/videos/03-training.mp4) — 查看训练配置、增强参数和训练日志。
+- **推理测试**：[观看视频](docs/videos/04-inference.mp4) — 加载模型、处理图片目录并浏览预测结果。
 
-点击链接查看或下载视频；操作界面可能随版本更新而变化。
+界面可能随版本更新而变化。视频中的数据和预测仅用于操作演示，实际标注需人工复核。
 
 ## 安装
 
