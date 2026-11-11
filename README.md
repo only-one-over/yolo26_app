@@ -12,6 +12,21 @@
 
 </div>
 
+## 界面与操作演示
+
+从导入素材、检查标注，到训练模型和浏览推理结果，可参考[图文操作教程](docs/tutorial.md)。
+
+![图片目录推理结果与浏览控件](docs/images/tutorial/04-inference.png)
+
+录屏演示：
+
+- [导入素材与标注](docs/videos/01-import-and-annotation.mp4)
+- [浏览与检查标注](docs/videos/02-review-annotations.mp4)
+- [设置并开始训练](docs/videos/03-training.mp4)
+- [图片目录推理与浏览结果](docs/videos/04-inference.mp4)
+
+点击链接查看或下载视频；操作界面可能随版本更新而变化。
+
 ## 安装
 
 ### Windows 一键安装
