@@ -98,6 +98,26 @@ def test_reader_reports_missing_image_and_stops(app, tmp_path):
     assert reader.wait(3000)
 
 
+def test_batch_scan_omits_cached_images_and_lists_legacy_history(tmp_path):
+    root = tmp_path / "inference"
+    legacy = create_batch(root)
+    (legacy / "000001.png").touch()
+    (legacy / "manifest.json").write_text(
+        '{"images":[{"file":"000001.png","count":1,"source":"original.png"}]}', encoding="utf-8"
+    )
+    source = tmp_path / "original.png"
+    source.touch()
+    predictor = SimpleNamespace(predict_image=Mock(return_value=(np.zeros((8, 8, 3), np.uint8), None)))
+    worker = _BatchPredictWorker(predictor, str(tmp_path), 0.25, 0.7, root)
+    scanned = []
+    worker.scanned_signal.connect(scanned.append)
+    worker.run()
+    assert scanned == [1]
+    predictor.predict_image.assert_called_once_with(str(source), conf=0.25, iou=0.7)
+    summaries = dict(list_batches(root, summaries=True))
+    assert len(summaries) == 2 and summaries[legacy] == {"count": 1}
+
+
 def test_new_project_creates_inference_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(ProjectManager, "add_recent_project", lambda path: None)
     config = ProjectManager.create_project("sample", str(tmp_path))

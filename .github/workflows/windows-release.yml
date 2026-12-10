@@ -113,6 +113,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v5
         with:
           path: release
@@ -120,11 +123,18 @@ jobs:
       - name: Select release tag
         id: release_tag
         shell: bash
-        run: echo "name=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          echo "name=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          if [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ -f "docs/releases/$RELEASE_TAG.md" ]]; then
+            echo "notes=docs/releases/$RELEASE_TAG.md" >> "$GITHUB_OUTPUT"
+          fi
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.release_tag.outputs.name }}
           target_commitish: ${{ github.sha }}
+          body_path: ${{ steps.release_tag.outputs.notes }}
           generate_release_notes: true
           prerelease: ${{ inputs.prerelease || false }}
           files: |

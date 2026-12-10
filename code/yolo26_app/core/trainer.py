@@ -40,44 +40,9 @@ class YOLOTrainer(QThread):
             return
 
     def _build_augmentation_kwargs(self) -> dict:
-        if self.config.augmentation_enabled:
-            return {
-                "hsv_h": self.config.hsv_h,
-                "hsv_s": self.config.hsv_s,
-                "hsv_v": self.config.hsv_v,
-                "degrees": self.config.degrees,
-                "translate": self.config.translate,
-                "scale": self.config.scale,
-                "shear": self.config.shear,
-                "perspective": self.config.perspective,
-                "flipud": self.config.flipud,
-                "fliplr": self.config.fliplr,
-                "mosaic": self.config.mosaic,
-                "mixup": self.config.mixup,
-                "cutmix": self.config.cutmix,
-                "copy_paste": self.config.copy_paste,
-                "erasing": self.config.erasing,
-                "auto_augment": self.config.auto_augment if self.config.auto_augment else None,
-            }
+        from yolo26_app.core.augmentation import build_augmentation_kwargs
 
-        return {
-            "hsv_h": 0.0,
-            "hsv_s": 0.0,
-            "hsv_v": 0.0,
-            "degrees": 0.0,
-            "translate": 0.0,
-            "scale": 0.0,
-            "shear": 0.0,
-            "perspective": 0.0,
-            "flipud": 0.0,
-            "fliplr": 0.0,
-            "mosaic": 0.0,
-            "mixup": 0.0,
-            "cutmix": 0.0,
-            "copy_paste": 0.0,
-            "erasing": 0.0,
-            "auto_augment": None,
-        }
+        return build_augmentation_kwargs(self.config)
 
     def _augmentation_log_summary(self, aug_kwargs: dict) -> str:
         preset = AUGMENTATION_PRESET_LABELS.get(self.config.augmentation_preset, self.config.augmentation_preset)

@@ -1,19 +1,27 @@
+from __future__ import annotations
+
 import math
+import json
 import os
 import random
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 import yaml
 
-from yolo26_app.core.annotation_canvas import AnnotationItem
 from yolo26_app.core.config import ClassItem
 from yolo26_app.core.logger import get_logger
+from yolo26_app.core.mask import decode_mask
 from yolo26_app.core.utils.common import imread_unicode
+
+if TYPE_CHECKING:
+    # Qt-dependent; only needed for type hints. The web backend passes plain
+    # geometry objects with the same attribute interface (see yolo26_web.compat).
+    from yolo26_app.core.annotation_canvas import AnnotationItem
 
 logger = get_logger(__name__)
 
@@ -104,9 +112,18 @@ class YOLOExporter:
                             bbox = ann.polygon.boundingRect()
                             if bbox.width() > 0 and bbox.height() > 0:
                                 has_valid_annotation = True
+                        elif ann.item_type == "mask":
+                            decode_mask(ann.mask_png)
+                            has_valid_annotation = True
                     elif task == "segment":
                         if ann.item_type == "polygon" and ann.polygon.size() >= 3:
                             has_valid_annotation = True
+                        elif ann.item_type == "mask":
+                            decode_mask(ann.mask_png)
+                            has_valid_annotation = True
+                    elif task == "mask" and ann.item_type == "mask":
+                        decode_mask(ann.mask_png)
+                        has_valid_annotation = True
                     elif task == "pose":
                         if ann.item_type in ("rect", "keypoint") and ann.keypoints:
                             if ann.rect is not None and ann.rect.width() > 0 and ann.rect.height() > 0 and len(ann.keypoints) == kpt_count:
@@ -150,6 +167,38 @@ class YOLOExporter:
         logger.info("开始导出到临时目录 %s", tmp_dir)
 
         try:
+            if task == "mask":
+                (tmp_dir / "images").mkdir()
+                (tmp_dir / "masks").mkdir()
+                manifest = {"classes": [c.name for c in classes], "images": []}
+                for image_index, (image_path, anns) in enumerate(annotations_dict.items()):
+                    check_cancelled()
+                    mask_anns = [a for a in anns if a.item_type == "mask"]
+                    if not mask_anns:
+                        advance()
+                        continue
+                    image = imread_unicode(image_path)
+                    if image is None:
+                        raise ValueError(f"无法读取图片: {image_path}")
+                    name = f"{image_index:06d}{Path(image_path).suffix.lower()}"
+                    shutil.copy2(image_path, tmp_dir / "images" / name)
+                    record = {"image": f"images/{name}", "original_name": Path(image_path).name, "instances": []}
+                    for index, ann in enumerate(mask_anns):
+                        mask = decode_mask(ann.mask_png)
+                        if mask.shape != image.shape[:2]:
+                            raise ValueError(f"掩码尺寸与图片不一致: {image_path}")
+                        mask_name = f"{image_index:06d}_{index:04d}.png"
+                        ok, data = cv2.imencode(".png", mask)
+                        if not ok:
+                            raise ValueError("掩码导出失败")
+                        data.tofile(str(tmp_dir / "masks" / mask_name))
+                        record["instances"].append({"class_index": ann.class_index, "mask": f"masks/{mask_name}"})
+                    manifest["images"].append(record)
+                    advance()
+                (tmp_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+                check_cancelled()
+                YOLOExporter._commit_export(tmp_dir, out)
+                return str(out / "manifest.json"), {"mask_count": len(manifest["images"])}
             if task == "classify":
                 _, stats = YOLOExporter._export_classify_dataset(
                     annotations_dict, classes, tmp_dir, train_ratio,
@@ -195,6 +244,10 @@ class YOLOExporter:
                     if not anns:
                         skipped_count += 1
                         continue
+                    if task == "segment" and any(a.item_type == "mask" for a in anns) and any(
+                        a.item_type == "polygon" and a.polygon.size() > 1000 for a in anns
+                    ):
+                        raise ValueError(f"图片 {img_path.name} 的多边形顶点过多，无法校验掩码转换；请使用无损掩码导出")
 
                     img = imread_unicode(str(img_path))
                     if img is None:
@@ -210,7 +263,35 @@ class YOLOExporter:
 
                     lines: List[str] = []
                     for ann in anns:
-                        if ann.item_type == "rect":
+                        if ann.item_type == "mask":
+                            mask = decode_mask(ann.mask_png)
+                            if mask.shape != (img_h, img_w):
+                                raise ValueError(f"掩码尺寸与图片不一致: {img_path}")
+                            if task == "segment":
+                                contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+                                if len(contours) != 1 or hierarchy is None or len(contours[0]) < 3:
+                                    raise ValueError(f"图片 {img_path.name} 的掩码包含空洞或分离区域，无法无损导出 YOLO 分割；请使用无损掩码导出")
+                                points = contours[0].reshape(-1, 2)
+                                if len(points) > 1000:
+                                    raise ValueError(f"图片 {img_path.name} 的掩码轮廓过于复杂，无法无损校验；请使用无损掩码导出")
+                                coords = [str(ann.class_index)]
+                                for x, y in points:
+                                    coords.extend((f"{x / img_w:.8f}", f"{y / img_h:.8f}"))
+                                # Check the serialized coordinates after the loader's segment resampling.
+                                from ultralytics.utils.ops import resample_segments
+
+                                normalized = np.asarray(coords[1:], dtype=np.float32).reshape(-1, 2)
+                                sampled = resample_segments([normalized], n=1000)[0]
+                                restored = sampled * np.array([img_w, img_h], dtype=np.float32)
+                                reconstructed = np.zeros_like(mask)
+                                cv2.fillPoly(reconstructed, [restored.astype(np.int32)], 255)
+                                if not np.array_equal(mask, reconstructed):
+                                    raise ValueError(f"图片 {img_path.name} 的掩码无法无损转换为 YOLO 多边形；请使用无损掩码导出")
+                                lines.append(" ".join(coords))
+                            elif task == "detect":
+                                x, y, w, h = cv2.boundingRect(mask)
+                                lines.append(f"{ann.class_index} {(x + w / 2) / img_w:.6f} {(y + h / 2) / img_h:.6f} {w / img_w:.6f} {h / img_h:.6f}")
+                        elif ann.item_type == "rect":
                             if task == "segment":
                                 continue
                             if task == "obb":

@@ -1,4 +1,3 @@
-import os
 import time
 from pathlib import Path
 from typing import List, Optional, Union
@@ -37,15 +36,17 @@ from yolo26_app.core.predictor import YOLOPredictor
 from yolo26_app.core.realsense_camera import RealSenseCamera
 from yolo26_app.ui import styles
 from yolo26_app.ui.export_dialog import ExportDialog
-from yolo26_app.ui.inference_page.cache import cache_root, delete_batch, list_batches
+from yolo26_app.ui.inference_page.cache import cache_root
 
 logger = get_logger(__name__)
 
 
 from yolo26_app.ui.inference_page.workers import (
     _ExportWorker,
+    _BatchHistoryWorker,
     _BatchPredictWorker,
     _BatchReadWorker,
+    _CaptureWorker,
     _ImagePredictWorker,
     _InferenceWorker,
     _ModelLoadWorker,
@@ -66,11 +67,14 @@ class TestWidget(QWidget):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.predictor = YOLOPredictor()
-        self.cap: Optional[cv2.VideoCapture] = None
+        self._capture_worker = None
+        self._retired_capture_workers = []
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._on_timer_timeout)
-        self._last_frame_time: float = 0.0
-        self._fps: float = 0.0
+        self._capture_fps = 0.0
+        self._inference_started = 0.0
+        self._inference_count = 0
+        self._awaiting_inference = False
         self._project_config: Optional[ProjectConfig] = None
         self.rs_camera = RealSenseCamera()
         self._show_depth = False
@@ -78,6 +82,7 @@ class TestWidget(QWidget):
         self._batch_index: int = 0
         self._batch_cache = []
         self._batch_predict_worker = None
+        self._batch_history_worker = None
         self._batch_reader = None
         self._retired_batch_readers = []
         self._batch_path = None
@@ -349,6 +354,10 @@ class TestWidget(QWidget):
         }
 
     def set_project_config(self, config: Optional[ProjectConfig]) -> None:
+        if self._capture_worker is not None:
+            self._on_stop()
+        if self._batch_history_worker is not None:
+            self._batch_history_worker.cancelled = True
         self._clear_batch()
         if config is None:
             # 自由空间模式:清空
@@ -433,6 +442,10 @@ class TestWidget(QWidget):
             self.STATE_EXPORTING: "模型导出中",
         }
         label = state_labels.get(self._model_state)
+        if self._batch_history_worker is not None:
+            label = "正在处理缓存历史"
+        elif any(worker.isRunning() for worker in self._retired_capture_workers):
+            label = "正在停止视频采集"
         if label:
             QMessageBox.warning(self, "提示", f"{label}，请等待完成后再操作")
             return True
@@ -546,31 +559,19 @@ class TestWidget(QWidget):
         )
         if not dir_path:
             return
-        extensions = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
         self._clear_batch()
-        cache_directory = cache_root(self._project_config).resolve()
-        for root, dirs, files in os.walk(dir_path):
-            dirs[:] = [d for d in dirs if (Path(root) / d).resolve() != cache_directory]
-            for f in files:
-                if os.path.splitext(f)[1].lower() in extensions:
-                    self._batch_images.append(os.path.join(root, f))
-        self._batch_images.sort()
-        if not self._batch_images:
-            QMessageBox.warning(self, "提示", "所选目录中没有找到图片文件")
-            return
-        self._batch_index = 0
         self._set_model_state(self.STATE_PREDICTING)
-        self.batch_progress.setRange(0, len(self._batch_images))
-        self.batch_progress.setValue(0)
+        self.batch_progress.setRange(0, 0)
         self.batch_progress.setFormat("预处理图片: %v/%m")
         self.batch_progress.setVisible(True)
         self.stop_btn.setEnabled(True)
-        self.result_label.setText("正在预处理图片...")
+        self.result_label.setText("正在扫描图片目录...")
         self._batch_predict_worker = _BatchPredictWorker(
-            self.predictor, self._batch_images[:], self.conf_spin.value(),
+            self.predictor, dir_path, self.conf_spin.value(),
             self.iou_spin.value(), cache_root(self._project_config), **self._get_advanced_params()
         )
         worker = self._batch_predict_worker
+        worker.scanned_signal.connect(self._on_batch_scanned)
         worker.progress_signal.connect(self.batch_progress.setValue)
         worker.done_signal.connect(self._on_batch_done)
         worker.error_signal.connect(self._on_batch_error)
@@ -579,6 +580,12 @@ class TestWidget(QWidget):
         worker.finished.connect(worker.deleteLater)
         worker.start()
 
+    def _on_batch_scanned(self, total: int) -> None:
+        worker = self._batch_predict_worker
+        if worker is not None and not worker.stop_requested:
+            self.batch_progress.setRange(0, total)
+            self.batch_progress.setValue(0)
+            self.result_label.setText("正在预处理图片...")
     def _clear_batch(self) -> None:
         if self._batch_predict_worker is not None:
             self._batch_predict_worker.request_stop()
@@ -601,7 +608,7 @@ class TestWidget(QWidget):
         reader.deleteLater()
 
     def _on_batch_done(self, batch) -> None:
-        if not self._batch_images:
+        if self._batch_predict_worker is None or self._batch_predict_worker.stop_requested:
             return
         self._open_batch(*batch)
 
@@ -637,43 +644,58 @@ class TestWidget(QWidget):
         if reader is not None:
             reader.wait(500)
 
-    def _choose_history(self, title):
-        try:
-            batches = list_batches(cache_root(self._project_config))
-        except OSError as exc:
-            QMessageBox.warning(self, "缓存错误", str(exc))
-            return None
+    def _start_history_worker(self, operation, action, path=None, *, readers=()):
+        worker = _BatchHistoryWorker(cache_root(self._project_config), operation, path, readers=readers)
+        self._batch_history_worker = worker
+        worker.finished.connect(lambda: self._on_history_finished(worker, action))
+        worker.start()
+
+    def _on_history_finished(self, worker, action):
+        self._batch_history_worker = None
+        worker.deleteLater()
+        if worker.cancelled:
+            return
+        if worker.error is not None:
+            QMessageBox.warning(self, "缓存错误", worker.error)
+        elif worker.operation == "open":
+            self._open_batch(*worker.result)
+        elif worker.operation == "list":
+            self._choose_history(worker.result, action)
+
+    def _choose_history(self, batches, action):
         if not batches:
             QMessageBox.information(self, "提示", "没有可用的历史结果")
-            return None
-        labels = [f"{path.name}（{len(data['images'])} 张）" for path, data in batches]
+            return
+        title = "历史结果" if action == "open" else "清理缓存"
+        labels = [f"{path.name}（{data['count']} 张）" for path, data in batches]
         label, ok = QInputDialog.getItem(self, title, "选择批次:", labels, 0, False)
-        return batches[labels.index(label)] if ok and label in labels else None
+        if not ok or label not in labels:
+            return
+        path, _ = batches[labels.index(label)]
+        if action == "delete":
+            if QMessageBox.question(self, "确认清理", f"删除缓存 {path.name}？") != QMessageBox.StandardButton.Yes:
+                return
+            if self._batch_path == path:
+                self._clear_batch()
+            readers = [reader for reader in self._retired_batch_readers if reader.batch == path and reader.isRunning()]
+        else:
+            readers = []
+        self._start_history_worker(action, action, path, readers=readers)
 
     def _open_batch_history(self) -> None:
         if self._check_model_busy():
             return
-        batch = self._choose_history("历史结果")
-        if batch:
-            self._open_batch(*batch)
+        self._start_history_worker("list", "open")
 
     def _delete_batch_history(self) -> None:
         if self._check_model_busy():
             return
-        batch = self._choose_history("清理缓存")
-        if not batch:
-            return
-        path, _ = batch
-        if QMessageBox.question(self, "确认清理", f"删除缓存 {path.name}？") != QMessageBox.StandardButton.Yes:
-            return
-        if self._batch_path == path:
-            self._clear_batch()
-        try:
-            delete_batch(cache_root(self._project_config), path)
-        except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "缓存清理失败", str(exc))
+        self._start_history_worker("list", "delete")
 
     def _on_batch_error(self, message: str) -> None:
+        worker = self._batch_predict_worker
+        if worker is None or worker.stop_requested:
+            return
         self._clear_batch()
         self.result_label.setText("图片预处理失败")
         QMessageBox.warning(self, "警告", f"图片预处理出错:\n{message}")
@@ -835,28 +857,45 @@ class TestWidget(QWidget):
         else:
             worker.deleteLater()
 
-    def _start_capture(self, source: Union[str, int]) -> None:
+    def _start_capture(self, source: Union[str, int], *, realsense=False) -> None:
         if self._check_model_busy():
             return
         self._on_stop()
         self._clear_batch()
-        self._batch_images = []
-        self._batch_index = 0
-        self.prev_btn.setVisible(False)
-        self.next_btn.setVisible(False)
-        self.cap = cv2.VideoCapture(source)
-        if not self.cap.isOpened():
-            QMessageBox.warning(self, "警告", "无法打开视频源")
-            self.cap = None
-            return
+        self._capture_fps = 0.0
+        self._inference_started = 0.0
+        self._inference_count = 0
+        self._awaiting_inference = False
+        self._last_frame = None
+        worker = _CaptureWorker(source, self.rs_camera if realsense else None)
+        self._capture_worker = worker
         self._start_inference_worker()
         self._set_model_state(self.STATE_PREDICTING)
         self.stop_btn.setEnabled(True)
         self.image_btn.setEnabled(False)
         self.video_btn.setEnabled(False)
         self.camera_btn.setEnabled(False)
-        self._last_frame_time = time.time()
-        self.timer.start(30)
+        self.rs_camera_btn.setEnabled(False)
+        self.rs_device_combo.setEnabled(False)
+        self.rs_refresh_btn.setEnabled(False)
+        worker.start()
+        self.timer.start(10)
+
+    def _dispose_capture_worker(self, worker: _CaptureWorker) -> None:
+        if worker in self._retired_capture_workers:
+            self._retired_capture_workers.remove(worker)
+        worker.deleteLater()
+
+    def _stop_capture_worker(self) -> None:
+        worker, self._capture_worker = self._capture_worker, None
+        if worker is None:
+            return
+        if worker.isRunning():
+            self._retired_capture_workers.append(worker)
+            worker.finished.connect(lambda: self._dispose_capture_worker(worker))
+            worker.stop()
+        else:
+            worker.deleteLater()
 
     def _on_refresh_rs_devices(self) -> None:
         self.rs_device_combo.clear()
@@ -880,109 +919,67 @@ class TestWidget(QWidget):
         if self.predictor.model is None:
             QMessageBox.warning(self, "警告", "请先加载模型")
             return
-        if self._check_model_busy():
-            return
-        self._on_stop()
-        self._clear_batch()
-        self._batch_images = []
-        self._batch_index = 0
-        self.prev_btn.setVisible(False)
-        self.next_btn.setVisible(False)
         serial = self.rs_device_combo.currentData()
         if serial is None:
             QMessageBox.warning(self, "警告", "请先选择一个 RealSense 设备")
             return
-        success = self.rs_camera.start(device_serial=serial)
-        if not success:
-            QMessageBox.warning(self, "警告", "无法打开 RealSense 设备")
-            return
-        self._start_inference_worker()
-        self._set_model_state(self.STATE_PREDICTING)
-        self.stop_btn.setEnabled(True)
-        self.image_btn.setEnabled(False)
-        self.video_btn.setEnabled(False)
-        self.camera_btn.setEnabled(False)
-        self.rs_camera_btn.setEnabled(False)
-        self.rs_device_combo.setEnabled(False)
-        self.rs_refresh_btn.setEnabled(False)
-        self._last_frame_time = time.time()
-        self.timer.start(30)
+        self._start_capture(serial, realsense=True)
 
     def _on_depth_check_toggled(self, checked: bool) -> None:
         self._show_depth = checked
+        if self._capture_worker is not None:
+            self._capture_worker.set_show_depth(checked)
 
     def _on_inference_result(self, annotated: np.ndarray, results: object) -> None:
+        if self.sender() is not self._inference_worker or self._capture_worker is None:
+            return
+        self._awaiting_inference = False
+        if self._show_depth and self._capture_worker.realsense is not None:
+            return
         if annotated is not None and annotated.size > 0:
             self._display_np_image(annotated)
         elif self._last_frame is not None and self._last_frame.size > 0:
             self._display_np_image(self._last_frame)
-        count = 0
         try:
-            if results is not None:
-                count = len(results.boxes)
-        except Exception:
+            count = len(results.boxes) if results is not None else 0
+        except (TypeError, AttributeError):
             count = 0
         self.det_count_label.setText(f"检测数量: {count}")
-        self.fps_label.setText(f"FPS: {self._fps:.1f}")
+        self._inference_count += 1
+        now = time.monotonic()
+        if not self._inference_started:
+            self._inference_started = now
+        elapsed = now - self._inference_started
+        fps = (self._inference_count - 1) / elapsed if elapsed > 0 else 0.0
+        self._set_capture_stats(f"{fps:.1f}")
+
+    def _set_capture_stats(self, inference_fps: str) -> None:
+        capture_label = "采集" if self._capture_worker.latest_only else "解码"
+        self.fps_label.setText(f"{capture_label}: {self._capture_fps:.1f} FPS | 推理: {inference_fps} FPS")
 
     def _on_timer_timeout(self) -> None:
-        frame = None
-        depth_np = None
-        if self.rs_camera.running:
-            color_np, depth_np = self.rs_camera.get_frames()
-            if color_np is None:
-                self._on_stop()
-                return
-            frame = color_np
-            self._last_frame = frame
-        elif self.cap is not None and self.cap.isOpened():
-            ret, frame = self.cap.read()
-            if not ret:
-                self._on_stop()
-                return
-            self._last_frame = frame
-        else:
-            self._on_stop()
-            return
-
-        current_time = time.time()
-        delta = current_time - self._last_frame_time
-        if delta > 0:
-            self._fps = 1.0 / delta
-        self._last_frame_time = current_time
-
+        capture = self._capture_worker
         worker = self._inference_worker
-        if worker is None:
+        if capture is None or worker is None or self._awaiting_inference:
+            return
+        item = capture.take_frame()
+        if item is None:
+            if not capture.isRunning():
+                error = capture.error
+                self._on_stop()
+                if error:
+                    QMessageBox.warning(self, "视频读取失败", error)
             return
 
-        if self._show_depth and depth_np is not None:
-            colorized = self.rs_camera.colorize_depth(depth_np)
-            if colorized is not None:
-                self._display_np_image(colorized)
-            else:
-                if not worker.is_busy:
-                    adv_params = self._get_advanced_params()
-                    worker.submit(
-                        frame,
-                        self.conf_spin.value(),
-                        self.iou_spin.value(),
-                        imgsz=adv_params["imgsz"],
-                        device=adv_params["device"],
-                        max_det=adv_params["max_det"],
-                    )
-        else:
-            if worker.is_busy:
-                self.fps_label.setText(f"FPS: {self._fps:.1f}")
-            else:
-                adv_params = self._get_advanced_params()
-                worker.submit(
-                    frame,
-                    self.conf_spin.value(),
-                    self.iou_spin.value(),
-                    imgsz=adv_params["imgsz"],
-                    device=adv_params["device"],
-                    max_det=adv_params["max_det"],
-                )
+        frame, depth_image, self._capture_fps = item
+        self._last_frame = frame
+        if self._show_depth and depth_image is not None:
+            self._display_np_image(depth_image)
+            self.det_count_label.setText("深度画面")
+            self._set_capture_stats("—")
+            return
+        self._awaiting_inference = True
+        worker.submit(frame, self.conf_spin.value(), self.iou_spin.value(), **self._get_advanced_params())
 
     def _on_stop(self) -> None:
         if self._batch_predict_worker is not None:
@@ -991,11 +988,9 @@ class TestWidget(QWidget):
             return
         self.timer.stop()
         self._stop_inference_worker()
-        if self.cap is not None:
-            self.cap.release()
-            self.cap = None
-        if self.rs_camera.running:
-            self.rs_camera.stop()
+        self._stop_capture_worker()
+        self._last_frame = None
+        self._awaiting_inference = False
         # 仅当处于实时推理状态时才重置，避免覆盖 validate/export 状态
         if self._model_state == self.STATE_PREDICTING:
             self._set_model_state(self.STATE_IDLE)
@@ -1012,12 +1007,15 @@ class TestWidget(QWidget):
     def has_running_background_workers(self) -> bool:
         workers = [
             self._inference_worker,
+            self._capture_worker,
+            *self._retired_capture_workers,
             *self._retired_inference_workers,
             self._model_load_worker,
             self._validate_worker,
             self._export_worker,
             self._image_predict_worker,
             self._batch_predict_worker,
+            self._batch_history_worker,
             self._batch_reader,
             *self._retired_batch_readers,
         ]
@@ -1026,6 +1024,8 @@ class TestWidget(QWidget):
     def request_stop_background_workers(self) -> None:
         self._on_stop()
         self._clear_batch_reader_only()
+        if self._batch_history_worker is not None:
+            self._batch_history_worker.cancelled = True
         for worker in (self._validate_worker, self._export_worker, self._image_predict_worker):
             if worker is not None:
                 worker.request_stop()
@@ -1258,19 +1258,17 @@ class TestWidget(QWidget):
 
     def _display_np_image(self, image_np: np.ndarray) -> None:
         if image_np.ndim == 2:
-            image_np = cv2.cvtColor(image_np, cv2.COLOR_GRAY2RGB)
-        elif image_np.shape[2] == 4:
-            image_np = cv2.cvtColor(image_np, cv2.COLOR_BGRA2RGB)
-        elif image_np.shape[2] == 3:
-            image_np = cv2.cvtColor(image_np, cv2.COLOR_BGR2RGB)
+            image_format = QImage.Format.Format_Grayscale8
+        else:
+            if image_np.shape[2] == 4:
+                image_np = cv2.cvtColor(image_np, cv2.COLOR_BGRA2BGR)
+            image_format = QImage.Format.Format_BGR888
         image_np = np.ascontiguousarray(image_np)
-        h, w, ch = image_np.shape
-        bytes_per_line = ch * w
-        q_img = QImage(image_np.copy(), w, h, bytes_per_line, QImage.Format.Format_RGB888)
-        pixmap = QPixmap.fromImage(q_img)
-        scaled = pixmap.scaled(
+        height, width = image_np.shape[:2]
+        image = QImage(image_np.data, width, height, image_np.strides[0], image_format)
+        scaled = image.scaled(
             self.result_label.size(),
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
-        self.result_label.setPixmap(scaled)
+        self.result_label.setPixmap(QPixmap.fromImage(scaled))

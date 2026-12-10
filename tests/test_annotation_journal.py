@@ -85,6 +85,45 @@ def test_widget_saves_incrementally_and_restores(tmp_path):
     assert app is not None
 
 
+def test_quick_navigation_does_not_replace_unloaded_annotations(tmp_path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtCore import QRectF, Qt
+    from PyQt6.QtGui import QImage
+    from PyQt6.QtWidgets import QApplication, QListWidgetItem, QWidget
+    from yolo26_app.core.annotation_canvas import AnnotationItem
+    from yolo26_app.core.config import ProjectConfig
+    from yolo26_app.ui.annotation import AnnotateWidget
+
+    app = QApplication.instance() or QApplication([])
+    host = QWidget()
+    host.current_project_config = ProjectConfig(project_path=str(tmp_path))
+    widget = AnnotateWidget(host)
+    paths = [str(tmp_path / f"{name}.png") for name in "abc"]
+    ann = AnnotationItem(0, QRectF(1, 2, 3, 4))
+    widget._annotations_dict[paths[1]] = [ann]
+    items = [QListWidgetItem(path) for path in paths]
+    for item, path in zip(items, paths):
+        item.setData(Qt.ItemDataRole.UserRole, path)
+
+    image = QImage(10, 10, QImage.Format.Format_RGB32)
+    with patch.object(widget, "_start_image_load"):
+        widget._on_image_selected(items[0], None)
+        widget._on_image_loaded(paths[0], image)
+        widget._on_image_selected(items[1], items[0])
+        widget._on_image_selected(items[2], items[1])
+        widget._on_image_loaded(paths[1], image)
+        widget.flush_autosave()
+
+    assert widget._annotations_dict[paths[1]] == [ann]
+    saved = json.loads((tmp_path / "annotations.json").read_text(encoding="utf-8"))
+    assert saved["annotations"]["b.png"][0]["rect"] == [1, 2, 3, 4]
+    assert not widget._journal_dirty_paths
+    widget.deleteLater()
+    host.deleteLater()
+    assert app is not None
+
+
 def test_failed_background_write_blocks_flush(tmp_path):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     pytest.importorskip("PyQt6")

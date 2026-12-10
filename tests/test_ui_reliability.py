@@ -4,6 +4,7 @@ import numpy as np
 import os
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -182,7 +183,10 @@ class UiReliabilityTests(unittest.TestCase):
             self.assertIsNotNone(first_worker)
             self.assertEqual(first_worker.start_calls, 1)
 
+            capture_worker = widget._capture_worker
             widget._on_stop()
+            self.assertTrue(capture_worker.wait(2000))
+            self.assertTrue(first_capture.released)
             self.assertIsNone(widget._inference_worker)
             self.assertEqual(first_worker.stop_calls, 1)
 
@@ -192,9 +196,16 @@ class UiReliabilityTests(unittest.TestCase):
             self.assertIsNot(first_worker, second_worker)
             self.assertEqual(second_worker.start_calls, 1)
 
-            widget._on_timer_timeout()
+            capture_worker = widget._capture_worker
+            for _ in range(100):
+                widget._on_timer_timeout()
+                if second_worker.submit_calls:
+                    break
+                time.sleep(0.005)
             self.assertEqual(second_worker.submit_calls, 1)
             widget._on_stop()
+            self.assertTrue(capture_worker.wait(2000))
+            self.assertTrue(second_capture.released)
             widget.deleteLater()
 
     def test_model_loaded_emits_shared_session(self):
@@ -490,8 +501,8 @@ class UiReliabilityTests(unittest.TestCase):
             widget.deleteLater()
 
     def test_project_autosave_is_complete_json(self):
-        annotations_path = Path(__file__).parent / "annotations.json"
-        try:
+        with tempfile.TemporaryDirectory() as project_dir:
+            annotations_path = Path(project_dir) / "annotations.json"
             project = ProjectConfig(
                 project_name="test",
                 project_path=str(annotations_path.parent),
@@ -508,8 +519,6 @@ class UiReliabilityTests(unittest.TestCase):
             self.assertEqual(saved["image_list"], ["image.jpg"])
             self.assertEqual(saved["current_image_path"], "image.jpg")
             host.deleteLater()
-        finally:
-            annotations_path.unlink(missing_ok=True)
 
     def test_temporary_state_restores_classes_and_current_image(self):
         source = AnnotateWidget()

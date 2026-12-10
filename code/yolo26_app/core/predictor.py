@@ -13,6 +13,7 @@ from ultralytics import YOLO
 
 from yolo26_app.core.logger import get_logger
 from yolo26_app.core.model_session import ModelSession
+from yolo26_app.core.inference_precision import fp16_inference_kwargs
 
 _TENSORRT_BUILDER_FLAG_ALIASES = (("FP16", "kFP16"), ("INT8", "kINT8"), ("TF32", "kTF32"))
 
@@ -88,12 +89,10 @@ class YOLOPredictor:
         image = cv2.imdecode(np.fromfile(image_path, dtype=np.uint8), cv2.IMREAD_COLOR)
         if image is None:
             return np.array([]), None
-        quantize = self._should_quantize()
         predict_kwargs = dict(
             source=image, conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, verbose=False
         )
-        if quantize is not None:
-            predict_kwargs["quantize"] = quantize
+        predict_kwargs.update(fp16_inference_kwargs(self.model_path, device))
         if device:
             predict_kwargs["device"] = device
         if self._is_onnx and self._model_task:
@@ -116,12 +115,10 @@ class YOLOPredictor:
     ) -> Tuple[np.ndarray, object]:
         if self.model is None:
             return frame_np, None
-        quantize = self._should_quantize()
         predict_kwargs = dict(
             source=frame_np, conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, verbose=False
         )
-        if quantize is not None:
-            predict_kwargs["quantize"] = quantize
+        predict_kwargs.update(fp16_inference_kwargs(self.model_path, device))
         if device:
             predict_kwargs["device"] = device
         if self._is_onnx and self._model_task:
@@ -593,16 +590,6 @@ class YOLOPredictor:
             if os.path.isfile(path) and path.lower().endswith((".yaml", ".yml")):
                 return path
         return ""
-
-    def _should_quantize(self) -> Optional[int]:
-        if self._is_onnx:
-            return None
-        try:
-            import torch
-
-            return 16 if torch.cuda.is_available() else None
-        except ImportError:
-            return None
 
     def _guess_onnx_task(self, path: str) -> str:
         """Try to infer task type from ONNX model metadata."""

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional
 import cv2
 import numpy as np
 
-from PyQt6.QtCore import Qt, QSize, pyqtSignal, QRectF, QPoint, QPointF, QThread, QTimer
+from PyQt6.QtCore import Qt, QSize, pyqtSignal, QRectF, QPoint, QPointF, QThread, QTimer, QSettings
 from PyQt6.QtGui import (
     QPixmap,
     QImage,
@@ -22,6 +22,7 @@ from PyQt6.QtGui import (
     QKeySequence,
     QShortcut,
     QCloseEvent,
+    QActionGroup,
 )
 from PyQt6.QtWidgets import (
     QApplication,
@@ -36,6 +37,7 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFrame,
     QInputDialog,
+    QMenu,
     QMessageBox,
     QLabel,
     QProgressDialog,
@@ -47,11 +49,16 @@ from PyQt6.QtWidgets import (
     QSpinBox,
     QLineEdit,
     QAbstractSpinBox,
-    QCheckBox,
     QDoubleSpinBox,
+    QTextEdit,
+    QPlainTextEdit,
 )
 
-from yolo26_app.core.annotation_canvas import AnnotationScene, AnnotationView, AnnotationItem, _clone_annotation
+from yolo26_app.core.annotation_canvas import (
+    AnnotationScene, AnnotationView, AnnotationItem, _clone_annotation, decode_mask_region, sam_mask_annotation,
+)
+from yolo26_app.core.mask import decode_mask
+from yolo26_app.ui.annotation_shortcuts import SETTINGS_KEY, ShortcutDialog, load_shortcuts
 from yolo26_app.core.config import ClassItem, ProjectConfig
 from yolo26_app.core.label_manager import LabelManager
 from yolo26_app.core.logger import get_logger
@@ -193,22 +200,55 @@ class _SamWorker(QThread):
         self._image = image
         self._points = points
         self._labels = labels
+        self.model_result = None
+        self.cancelled = False
+
+    def stop(self):
+        self.cancelled = True
 
     def run(self):
-        use_autocast = False
         try:
             import torch
-            use_autocast = torch.cuda.is_available()
-        except ImportError:
-            pass
+            if self._task == "prepare_model":
+                from yolo26_app.core.auto_annotator import SAMAnnotator
+                from yolo26_app.core.bundled_models import bundled_search_dirs
+                from yolo26_app.core.paths import SYSTEM_MODEL_SUBDIRS
 
-        ctx = torch.autocast("cuda", dtype=torch.bfloat16) if use_autocast else nullcontext()
-
-        try:
+                if self._predictor is None:
+                    self._predictor = SAMAnnotator()
+                if not self._predictor.available:
+                    raise RuntimeError("请先安装 SAM 2（pip install sam2）")
+                SYSTEM_MODEL_SUBDIRS["sam2"].mkdir(parents=True, exist_ok=True)
+                scan_dirs = bundled_search_dirs("sam2")
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+                for directory in scan_dirs:
+                    info = self._predictor.scan_model_file(directory)
+                    if info:
+                        path, model_type, config = info
+                        if not self._predictor.verify_official_model_file(path, model_type):
+                            self.model_result = (scan_dirs, device, True, False)
+                        else:
+                            self._load_model(path, config, device)
+                            self.model_result = (scan_dirs, device, False, True)
+                        return
+                self.model_result = (scan_dirs, device, False, False)
+                return
+            if self._task == "load_model":
+                self._load_model(*self._image)
+                self.model_result = ([], '', False, True)
+                return
+            use_autocast = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+            ctx = torch.autocast("cuda", dtype=torch.bfloat16) if use_autocast else nullcontext()
             if self._task == "encode":
+                image = self._image.convertToFormat(QImage.Format.Format_RGB888)
+                pixels = image.constBits()
+                pixels.setsize(image.sizeInBytes())
+                rgb = np.frombuffer(pixels, dtype=np.uint8).reshape(image.height(), image.bytesPerLine())
+                rgb = np.ascontiguousarray(rgb[:, :image.width() * 3].reshape(image.height(), image.width(), 3))
                 with ctx:
-                    self._predictor.set_image(self._image)
-                self.encoding_done.emit()
+                    self._predictor.set_image(rgb)
+                if not self.cancelled:
+                    self.encoding_done.emit()
             elif self._task == "predict":
                 with ctx:
                     masks, scores, logits = self._predictor.predict(
@@ -216,9 +256,15 @@ class _SamWorker(QThread):
                         point_labels=self._labels,
                         multimask_output=True,
                     )
-                self.prediction_done.emit((masks, scores, logits))
+                if not self.cancelled:
+                    self.prediction_done.emit((masks, scores, logits))
         except Exception as e:
-            self.error_occurred.emit(str(e))
+            if not self.cancelled:
+                self.error_occurred.emit(str(e))
+
+    def _load_model(self, path, config, device):
+        if not self._predictor.load_model(path, config, device):
+            raise RuntimeError(f"SAM 2 模型加载失败: {path}")
 
 
 class _ModelDownloadWorker(QThread):
@@ -349,17 +395,18 @@ class _BatchDetectWorker(QThread):
 
 
 class _YoloSamBatchWorker(QThread):
-    """YOLO + SAM2 串联批量标注 worker:YOLO 预测 bbox → SAM2 用 box prompt 生成 mask → 转 polygon"""
+    """YOLO 预测框并使用 SAM2 生成多边形或掩码标注。"""
     progress_signal = pyqtSignal(int, int)
     done_signal = pyqtSignal(dict, int)
     error_signal = pyqtSignal(str)
 
-    def __init__(self, image_list, yolo_annotator, sam_predictor, conf):
+    def __init__(self, image_list, yolo_annotator, sam_predictor, conf, *, preserve_holes=False):
         super().__init__()
         self._image_list = image_list
         self._yolo_annotator = yolo_annotator
         self._sam_predictor = sam_predictor
         self._conf = conf
+        self._preserve_holes = preserve_holes
         self._stop_flag = False
 
     def run(self):
@@ -393,7 +440,7 @@ class _YoloSamBatchWorker(QThread):
                     classes = result.boxes.cls.cpu().numpy()  # (N,)
                     # SAM2 set_image 每图一次
                     with ctx:
-                        self._sam_predictor.set_image(image)
+                        self._sam_predictor.set_image(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
                     anns: List[AnnotationItem] = []
                     h, w = image.shape[:2]
                     for box, cls in zip(boxes_xyxy, classes):
@@ -401,37 +448,21 @@ class _YoloSamBatchWorker(QThread):
                             break
                         try:
                             with ctx:
-                                masks, scores, logits = self._sam_predictor.predict(
+                                masks, _, _ = self._sam_predictor.predict(
                                     box=box,
                                     multimask_output=False,
                                 )
+                            if masks is None or not len(masks) or masks[0] is None:
+                                continue
                             mask = masks[0]
-                            if mask is None:
-                                continue
-                            mask_u8 = (mask.astype(np.uint8)) * 255
-                            # mask 尺寸可能与原图不一致(SAM2 内部 resize),对齐到原图
-                            if mask_u8.shape[:2] != (h, w):
-                                mask_u8 = cv2.resize(mask_u8, (w, h), interpolation=cv2.INTER_NEAREST)
-                            contours, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                            if not contours:
-                                continue
-                            # 取最大轮廓
-                            contour = max(contours, key=cv2.contourArea)
-                            # 简化 polygon
-                            epsilon = 0.002 * cv2.arcLength(contour, True)
-                            approx = cv2.approxPolyDP(contour, epsilon, True)
-                            pts = approx.reshape(-1, 2)
-                            if len(pts) < 3:
-                                continue  # 至少 3 点才能构成 polygon
-                            if len(pts) > 200:
-                                logger.warning(f"YOLO+SAM2 批量:polygon 简化后点数 {len(pts)} > 200,跳过该标注 {img_path}")
-                                continue
-                            polygon = QPolygonF([QPointF(float(p[0]), float(p[1])) for p in pts])
-                            anns.append(AnnotationItem(
-                                class_index=int(cls),
-                                polygon=polygon,
-                                item_type="polygon",
-                            ))
+                            if mask.shape != (h, w):
+                                mask = cv2.resize(mask.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
+                            ann = sam_mask_annotation(
+                                mask, int(cls), preserve_holes=self._preserve_holes,
+                                epsilon_ratio=0.002, max_points=200,
+                            )
+                            if ann is not None:
+                                anns.append(ann)
                         except Exception as e:
                             logger.warning(f"YOLO+SAM2 批量:单 bbox 处理失败,跳过 {img_path}: {e}")
                             continue
@@ -521,12 +552,13 @@ class _MediaIndexWorker(QThread):
 
 
 class _ImageLoadWorker(QThread):
-    image_ready = pyqtSignal(str, object)
+    image_ready = pyqtSignal(str, object, object)
     error_signal = pyqtSignal(str, str)
 
-    def __init__(self, image_path: str, parent=None):
+    def __init__(self, image_path: str, mask_images=(), parent=None):
         super().__init__(parent)
         self._image_path = image_path
+        self._mask_images = mask_images
 
     def stop(self) -> None:
         self.requestInterruption()
@@ -546,7 +578,121 @@ class _ImageLoadWorker(QThread):
         if image.isNull():
             self.error_signal.emit(self._image_path, reader.errorString())
             return
-        self.image_ready.emit(self._image_path, image)
+        regions = {}
+        try:
+            for encoded in self._mask_images:
+                if self.isInterruptionRequested():
+                    return
+                regions[encoded] = decode_mask_region(encoded)
+        except ValueError as exc:
+            self.error_signal.emit(self._image_path, str(exc))
+            return
+        self.image_ready.emit(self._image_path, image, regions)
+
+
+def _read_project_annotations(config):
+    project_path = config.project_path
+    annotations_path = ProjectManager.get_annotations_path(config)
+    try:
+        if annotations_path.exists():
+            with open(annotations_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        else:
+            data = {}
+        journal_path = Path(project_path) / "annotations.journal"
+        if recover_partial_tail(journal_path):
+            logger.warning("标注日志末尾不完整，原文件已备份并恢复完整记录")
+        data, journal_seq = replay_journal(data, journal_path)
+    except (json.JSONDecodeError, OSError, ValueError, RuntimeError) as exc:
+        raise RuntimeError(f"读取标注失败，已停止自动保存: {exc}") from exc
+    image_list = data.get("image_list", [])
+    # 相对路径还原为绝对路径，绝对路径直接用（老项目兼容）
+    restored_list = []
+    for p in image_list:
+        if os.path.isabs(p):
+            restored_list.append(p)
+        else:
+            restored_list.append(os.path.join(project_path, p))
+    image_list = restored_list
+    annotations_data = data.get("annotations", {})
+    try:
+        for items in annotations_data.values():
+            for item in items:
+                if item.get("item_type") == "mask":
+                    decode_mask(item.get("mask_png", ""))
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError(f"读取掩码失败，已停止自动保存: {exc}") from exc
+    # 批量收集所有需要检查的路径，一次性去重后用 os.scandir 批量验证，
+    # 避免 N+M 次独立 os.path.isfile 调用（每次都是独立系统调用）。
+    all_paths_to_check = set(image_list)
+    for path in annotations_data.keys():
+        if os.path.isabs(path):
+            all_paths_to_check.add(path)
+        else:
+            all_paths_to_check.add(os.path.join(project_path, path))
+    existing_files: set = set()
+    if all_paths_to_check:
+        # 按父目录分组，用 os.scandir 一次列出目录内容
+        dir_groups: dict = {}
+        for p in all_paths_to_check:
+            parent = os.path.dirname(p)
+            dir_groups.setdefault(parent, []).append(os.path.basename(p))
+        for dir_path, basenames in dir_groups.items():
+            try:
+                existing_in_dir = {entry.name for entry in os.scandir(dir_path) if entry.is_file()}
+                for bn in basenames:
+                    if bn in existing_in_dir:
+                        existing_files.add(os.path.join(dir_path, bn))
+            except OSError:
+                pass
+    valid_images = [p for p in image_list if p in existing_files]
+    annotations = {}
+    for path, items in annotations_data.items():
+        if os.path.isabs(path):
+            abs_path = path
+        else:
+            abs_path = os.path.join(project_path, path)
+        if abs_path not in existing_files:
+            continue
+        anns: List[AnnotationItem] = []
+        for d in items:
+            rect = QRectF(*d["rect"]) if "rect" in d else QRectF()
+            polygon = QPolygonF()
+            if "polygon" in d:
+                for pt in d["polygon"]:
+                    polygon.append(QPointF(pt[0], pt[1]))
+            keypoints = [QPointF(pt[0], pt[1]) for pt in d.get("keypoints", [])]
+            # OBB 类型读取 angle(弧度),向后兼容老数据默认 0.0
+            angle = d.get("angle", 0.0) if d.get("item_type") == "obb" else 0.0
+            anns.append(AnnotationItem(
+                class_index=d.get("class_index", 0),
+                rect=rect,
+                polygon=polygon if "polygon" in d else QPolygonF(),
+                item_type=d.get("item_type", "rect"),
+                keypoints=keypoints,
+                angle=angle,
+                mask_png=d.get("mask_png", ""),
+            ))
+        annotations[abs_path] = anns
+    current_path = data.get("current_image_path", "")
+    if current_path and not os.path.isabs(current_path):
+        current_path = os.path.join(project_path, current_path)
+    return journal_seq, valid_images, annotations, current_path
+
+
+class _ProjectAnnotationsWorker(QThread):
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.snapshot = None
+        self.error = None
+        self.cancelled = False
+
+    def run(self):
+        try:
+            self.snapshot = _read_project_annotations(self.config)
+        except Exception as exc:
+            self.error = exc
 
 
 class _AnnotationJournalWorker(QThread):
@@ -799,13 +945,19 @@ class AnnotateWidget(QWidget):
         self._label_manager = LabelManager()
         self._annotations_dict: Dict[str, List[AnnotationItem]] = {}
         self._current_image_path: str = ""
+        self._loaded_image_path = ""
+        self._loaded_image = QImage()
+        self._project_load_worker = None
+        self._retired_project_load_workers = []
+        self._project_load_failed = False
         self._image_list: List[str] = []
         self._yolo_annotator = None
         self._sam_annotator = None
         self._dino_annotator = None
         self._sam_instructions_shown = False
-        self._sam_encoding = False
+        self._sam_preserve_holes = False
         self._sam_worker = None
+        self._sam_encoded_image_path = ""
         self._pending_sam_image_path = ""
         self._batch_worker = None
         self._yolo_sam_worker: Optional[_YoloSamBatchWorker] = None
@@ -848,12 +1000,6 @@ class AnnotateWidget(QWidget):
             self._yolo_annotator = YOLOPreAnnotator()
         return self._yolo_annotator
 
-    def _get_sam_annotator(self):
-        if self._sam_annotator is None:
-            from yolo26_app.core.auto_annotator import SAMAnnotator
-            self._sam_annotator = SAMAnnotator()
-        return self._sam_annotator
-
     def _get_dino_annotator(self):
         if self._dino_annotator is None:
             from yolo26_app.core.auto_annotator import GroundingDINOAnnotator
@@ -861,32 +1007,29 @@ class AnnotateWidget(QWidget):
         return self._dino_annotator
 
     def _sam_set_image_async(self, image_path: str) -> None:
-        if self._sam_annotator is None or self._sam_annotator._predictor is None:
+        if (not image_path or image_path != self._loaded_image_path
+                or self._sam_annotator is None or self._sam_annotator._predictor is None
+                or self._yolo_sam_worker is not None):
             return
-        if self._sam_worker is not None and self._sam_worker.isRunning():
+        if self._sam_worker is not None:
             self._pending_sam_image_path = image_path
             return
-        import cv2
-        image = cv2.imdecode(np.fromfile(image_path, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if image is None:
+        if self._sam_encoded_image_path == image_path:
             return
-        self._sam_encoding = True
+        self._sam_encoded_image_path = ""
         self._scene._sam_encoding = True
         window = self.window()
         if hasattr(window, "statusbar"):
             window.statusbar.showMessage("SAM 2 正在编码图像...")
-        worker = _SamWorker(self._sam_annotator._predictor, task="encode", image=image)
-        worker.encoding_done.connect(self._on_sam_encode_done)
-        worker.error_occurred.connect(self._on_sam_error)
-        worker.finished.connect(worker.deleteLater)
-        worker.finished.connect(lambda _worker=worker: self._on_sam_worker_finished(_worker))
-        self._sam_worker = worker
-        worker.start()
+        worker = _SamWorker(self._sam_annotator._predictor, task="encode", image=self._loaded_image)
+        worker.encoding_done.connect(lambda: self._on_sam_encode_done(image_path))
+        self._start_sam_worker(worker)
 
     def _sam_predict_async(self) -> None:
         if self._sam_annotator is None or self._sam_annotator._predictor is None:
             return
-        if self._sam_encoding:
+        if (self._sam_worker is not None or self._yolo_sam_worker is not None
+                or not self._loaded_image_path or self._sam_encoded_image_path != self._loaded_image_path):
             return
         points, labels = self._scene.get_sam_input_points()
         if points is None or len(points) == 0:
@@ -897,46 +1040,69 @@ class AnnotateWidget(QWidget):
         window = self.window()
         if hasattr(window, "statusbar"):
             window.statusbar.showMessage("SAM 2 正在预测...")
-        if self._sam_worker is not None and self._sam_worker.isRunning():
-            return
         worker = _SamWorker(
             self._sam_annotator._predictor,
             task="predict",
             points=points_np,
             labels=labels_np,
         )
-        worker.prediction_done.connect(self._on_sam_predict_done)
+        image_path = self._current_image_path
+        class_index = self._scene.current_class_index
+        preserve_holes = self._sam_preserve_holes
+
+        def apply_result(result):
+            if (not worker.cancelled and self._loaded_image_path == image_path and self._scene.current_tool == "sam"
+                    and self._scene.current_class_index == class_index
+                    and self._scene.get_sam_input_points() == (points, labels)):
+                self._on_sam_predict_done(result, preserve_holes=preserve_holes)
+
+        worker.prediction_done.connect(apply_result)
+        self._start_sam_worker(worker)
+
+    def _start_sam_worker(self, worker: _SamWorker) -> None:
         worker.error_occurred.connect(self._on_sam_error)
-        worker.finished.connect(worker.deleteLater)
-        worker.finished.connect(lambda _worker=worker: self._on_sam_worker_finished(_worker))
+        worker.finished.connect(lambda: self._on_sam_worker_finished(worker))
         self._sam_worker = worker
         worker.start()
 
     def _on_sam_worker_finished(self, worker: _SamWorker) -> None:
-        if self._sam_worker is worker:
-            self._sam_worker = None
+        worker.deleteLater()
+        if self._sam_worker is not worker:
+            return
+        self._sam_worker = None
+        self._scene._sam_encoding = False
         pending_path = self._pending_sam_image_path
         self._pending_sam_image_path = ""
-        if pending_path and pending_path == self._current_image_path:
-            QTimer.singleShot(0, lambda path=pending_path: self._sam_set_image_async(path))
+        if worker.cancelled:
+            return
+        if worker.model_result is not None:
+            self._sam_annotator = worker._predictor
+            self._on_sam_model_prepared(*worker.model_result)
+        if pending_path and self._scene.current_tool == "sam":
+            self._sam_set_image_async(pending_path)
 
-    def _on_sam_encode_done(self) -> None:
-        self._sam_encoding = False
+    def _on_sam_encode_done(self, image_path: str) -> None:
+        self._sam_encoded_image_path = image_path
         self._scene._sam_encoding = False
         window = self.window()
-        if hasattr(window, "statusbar"):
+        if image_path == self._loaded_image_path and hasattr(window, "statusbar"):
             window.statusbar.showMessage("SAM 2 编码完成，可以开始标注")
 
-    def _on_sam_predict_done(self, result) -> None:
-        masks, scores, logits = result
-        self._scene.apply_sam_result(masks, scores)
-        self._save_current_annotations()
+    def _on_sam_predict_done(self, result, *, preserve_holes: bool = False) -> None:
+        masks, scores, _ = result
+        try:
+            added = self._scene.apply_sam_result(masks, scores, preserve_holes=preserve_holes)
+        except (ValueError, cv2.error) as exc:
+            self._on_sam_error(str(exc))
+            return
+        if added:
+            self._scene.clear_sam_points()
+            self._save_current_annotations()
         window = self.window()
         if hasattr(window, "statusbar"):
-            window.statusbar.showMessage("就绪")
+            window.statusbar.showMessage("标注已完成，可继续选择下一个物品" if added else "未生成有效掩码，请调整提示点后重试")
 
     def _on_sam_error(self, error_msg: str) -> None:
-        self._sam_encoding = False
         self._scene._sam_encoding = False
         window = self.window()
         if hasattr(window, "statusbar"):
@@ -1016,9 +1182,19 @@ class AnnotateWidget(QWidget):
         toolbar_layout.addWidget(self._create_toolbar_separator())
 
         # --- Group 3: AI辅助 ---
-        self._btn_sam = QPushButton("SAM分割")
+        self._btn_sam = QPushButton("SAM：正常分割")
         self._btn_sam.setIcon(self._load_icon("tool-sam"))
         self._btn_sam.setIconSize(icon_size)
+        sam_menu = QMenu(self._btn_sam)
+        sam_modes = QActionGroup(sam_menu)
+        for label, preserve_holes in (("正常分割", False), ("镂空分割", True)):
+            action = sam_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(not preserve_holes)
+            action.setData(preserve_holes)
+            sam_modes.addAction(action)
+        sam_modes.triggered.connect(self._select_sam_mode)
+        self._btn_sam.setMenu(sam_menu)
         self._btn_dino = QPushButton("文本检测")
         self._btn_dino.setIcon(self._load_icon("tool-dino"))
         self._btn_dino.setIconSize(icon_size)
@@ -1090,6 +1266,9 @@ class AnnotateWidget(QWidget):
         btn_row.addWidget(self._btn_remove_class)
         btn_row.addStretch()
         class_layout.addLayout(btn_row)
+        self._btn_shortcuts = QPushButton("快捷键设置…")
+        self._btn_shortcuts.setToolTip("自定义标注工具和操作快捷键")
+        class_layout.addWidget(self._btn_shortcuts)
 
         left_splitter.addWidget(class_group)
         left_splitter.setSizes([400, 200])
@@ -1115,7 +1294,6 @@ class AnnotateWidget(QWidget):
         self._btn_select.clicked.connect(lambda: self._set_tool("select"))
         self._btn_delete.clicked.connect(self._delete_selected)
         self._btn_clear_annotations.clicked.connect(self._clear_current_annotations)
-        self._btn_sam.clicked.connect(self._sam_annotate)
         self._btn_dino.clicked.connect(self._text_detect)
         self._btn_batch.clicked.connect(self._batch_detect)
         self._btn_import_img.clicked.connect(self._import_images)
@@ -1129,54 +1307,95 @@ class AnnotateWidget(QWidget):
         )
         self._btn_add_class.clicked.connect(self._add_class)
         self._btn_remove_class.clicked.connect(self._remove_class)
+        self._btn_shortcuts.clicked.connect(self._edit_shortcuts)
         self._class_list_widget.currentRowChanged.connect(self._on_class_selected)
         self._scene.annotations_changed.connect(self._on_annotations_changed)
 
-        self._next_image_shortcut = QShortcut(QKeySequence("Shift+Space"), self)
-        self._next_image_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self._next_image_shortcut.setAutoRepeat(False)
-        self._next_image_shortcut.activated.connect(self._go_to_next_image)
+        self._shortcut_values = load_shortcuts()
+        actions = {
+            "rect": lambda: self._set_tool("rect"), "obb": lambda: self._set_tool("obb"),
+            "polygon": lambda: self._set_tool("polygon"), "keypoint": lambda: self._set_tool("keypoint"),
+            "select": lambda: self._set_tool("select"), "sam": self._sam_annotate,
+            "previous": self._go_to_previous_image, "next": self._go_to_next_image,
+            "next_alt": self._go_to_next_image, "delete": self._delete_selected,
+            "delete_alt": self._delete_selected, "undo": self._scene.undo, "redo": self._scene.redo,
+            "confirm": self._confirm_annotation, "confirm_alt": self._confirm_annotation,
+            "cancel": self._cancel_annotation,
+        }
+        self._shortcuts = {}
+        for key, action in actions.items():
+            shortcut = QShortcut(QKeySequence(self._shortcut_values[key], QKeySequence.SequenceFormat.PortableText), self)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.setAutoRepeat(False)
+            shortcut.activated.connect(action)
+            self._shortcuts[key] = shortcut
+        self._shortcut_dialog_open = False
+        QApplication.instance().focusChanged.connect(self._on_shortcut_focus_changed)
+        self._update_shortcut_tooltips()
 
-        self._delete_shortcut = QShortcut(QKeySequence("Space"), self)
-        self._delete_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self._delete_shortcut.setAutoRepeat(False)
-        self._delete_shortcut.activated.connect(self._delete_selected)
+    def _on_shortcut_focus_changed(self, _old, focused) -> None:
+        self._set_shortcuts_enabled(not self._shortcut_dialog_open and not isinstance(
+            focused, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox)
+        ))
 
-        # 工具切换快捷键:R=矩形 / P=多边形 / O=OBB / K=关键点 / S=SAM / A=选择
-        self._rect_tool_shortcut = QShortcut(QKeySequence("R"), self)
-        self._rect_tool_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self._rect_tool_shortcut.activated.connect(lambda: self._set_tool("rect"))
+    def _set_shortcuts_enabled(self, enabled: bool) -> None:
+        for shortcut in self._shortcuts.values():
+            shortcut.setEnabled(enabled)
 
-        self._polygon_tool_shortcut = QShortcut(QKeySequence("P"), self)
-        self._polygon_tool_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self._polygon_tool_shortcut.activated.connect(lambda: self._set_tool("polygon"))
+    def _edit_shortcuts(self) -> None:
+        self._shortcut_dialog_open = True
+        self._set_shortcuts_enabled(False)
+        try:
+            dialog = ShortcutDialog(self._shortcut_values, self)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            settings = QSettings("YOLO26", "YOLO26 App")
+            settings.setValue(SETTINGS_KEY, json.dumps(dialog.values, ensure_ascii=False))
+            settings.sync()
+            if settings.status() != QSettings.Status.NoError:
+                QMessageBox.warning(self, "保存失败", "无法保存快捷键设置，请检查用户设置的写入权限。")
+                return
+            self._shortcut_values = dialog.values
+            for key, shortcut in self._shortcuts.items():
+                shortcut.setKey(QKeySequence(self._shortcut_values[key], QKeySequence.SequenceFormat.PortableText))
+            self._update_shortcut_tooltips()
+        finally:
+            self._shortcut_dialog_open = False
+            self._on_shortcut_focus_changed(None, QApplication.focusWidget())
 
-        self._obb_tool_shortcut = QShortcut(QKeySequence("O"), self)
-        self._obb_tool_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self._obb_tool_shortcut.activated.connect(lambda: self._set_tool("obb"))
+    def _shortcut_text(self, key: str) -> str:
+        return QKeySequence(self._shortcut_values[key], QKeySequence.SequenceFormat.PortableText).toString()
 
-        self._keypoint_tool_shortcut = QShortcut(QKeySequence("K"), self)
-        self._keypoint_tool_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self._keypoint_tool_shortcut.activated.connect(lambda: self._set_tool("keypoint"))
+    def _update_shortcut_tooltips(self) -> None:
+        for button, key, label in (
+            (self._btn_rect, "rect", "矩形标注"), (self._btn_obb, "obb", "旋转框"),
+            (self._btn_polygon, "polygon", "多边形标注"), (self._btn_keypoint, "keypoint", "关键点"),
+            (self._btn_select, "select", "选择"),
+            (self._btn_delete, "delete", "删除标注"),
+        ):
+            button.setToolTip(f"{label}（{self._shortcut_text(key)}）")
+        self._btn_sam.setToolTip(f"选择 SAM 分割模式（{self._shortcut_text('sam')} 启用当前模式）")
 
-        self._sam_tool_shortcut = QShortcut(QKeySequence("S"), self)
-        self._sam_tool_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self._sam_tool_shortcut.activated.connect(self._sam_annotate)
+    def _confirm_annotation(self) -> None:
+        if self._scene.current_tool == "sam":
+            self._sam_predict_async()
+        elif self._scene.current_tool == "keypoint" and self._scene._keypoint_points:
+            self._scene._finish_keypoint()
+        elif self._scene.current_tool == "polygon":
+            self._scene.finish_polygon()
 
-        self._select_tool_shortcut = QShortcut(QKeySequence("A"), self)
-        self._select_tool_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self._select_tool_shortcut.activated.connect(lambda: self._set_tool("select"))
-
-        self._previous_image_shortcut = QShortcut(QKeySequence("Up"), self._view)
-        self._previous_image_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self._previous_image_shortcut.activated.connect(self._go_to_previous_image)
-        self._canvas_next_image_shortcut = QShortcut(QKeySequence("Down"), self._view)
-        self._canvas_next_image_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self._canvas_next_image_shortcut.activated.connect(self._go_to_next_image)
+    def _cancel_annotation(self) -> None:
+        if self._scene.current_tool == "sam":
+            self._scene.clear_sam_points()
+            self._set_tool("select")
+        else:
+            self._scene._cancel_drawing()
 
     def _on_annotations_changed(self) -> None:
-        self._save_current_annotations()
-        self._schedule_autosave()
+        if self._loaded_image_path and self._loaded_image_path == self._current_image_path:
+            self._save_current_annotations()
+            self._journal_dirty_paths.add(self._loaded_image_path)
+            self._schedule_autosave()
 
     def _schedule_autosave(self) -> None:
         self.state_changed.emit()
@@ -1186,7 +1405,7 @@ class AnnotateWidget(QWidget):
         self._autosave_timer.stop()
         self._save_current_annotations()
         config = self._current_project_config()
-        if config is None:
+        if config is None or self._project_load_worker is not None or self._project_load_failed:
             return
         self._wait_annotation_journal()
         self._queue_annotation_journal()
@@ -1250,6 +1469,8 @@ class AnnotateWidget(QWidget):
                     item["angle"] = ann.angle
                 if ann.item_type == "polygon" and ann.polygon is not None:
                     item["polygon"] = [[p.x(), p.y()] for p in ann.polygon]
+                if ann.item_type == "mask":
+                    item["mask_png"] = ann.mask_png
                 if ann.keypoints:
                     item["keypoints"] = [[p.x(), p.y()] for p in ann.keypoints]
                 items.append(item)
@@ -1272,6 +1493,8 @@ class AnnotateWidget(QWidget):
         workers = [
             self._thumb_worker,
             self._image_load_worker,
+            self._project_load_worker,
+            *self._retired_project_load_workers,
             self._media_import_worker,
             self._sam_worker,
             self._batch_worker,
@@ -1288,6 +1511,8 @@ class AnnotateWidget(QWidget):
         self._pending_image_path = ""
         self._pending_sam_image_path = ""
         self._thumbnail_reload_pending = False
+        if self._project_load_worker is not None:
+            self._project_load_worker.cancelled = True
         for worker in self._background_workers():
             try:
                 stop = getattr(worker, "stop", None)
@@ -1415,7 +1640,7 @@ class AnnotateWidget(QWidget):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        self._scene.clear_annotations()
+        self._scene.load_annotations([])
         self._annotations_dict[self._current_image_path] = []
         self._journal_dirty_paths.add(self._current_image_path)
         self._schedule_autosave()
@@ -1553,6 +1778,7 @@ class AnnotateWidget(QWidget):
             frame_interval_seconds=frame_interval_seconds,
             parent=None,
         )
+        project = self._current_project_config()
         worker.progress_signal.connect(self._on_media_import_progress)
         worker.done_signal.connect(
             lambda images, frames, videos, failed, cancelled: self._on_media_import_done(
@@ -1562,7 +1788,7 @@ class AnnotateWidget(QWidget):
                 failed,
                 cancelled,
                 select_first_if_empty,
-            )
+            ) if self._current_project_config() is project else None
         )
         worker.error_signal.connect(self._on_media_import_error)
         progress.canceled.connect(worker.stop)
@@ -1623,6 +1849,9 @@ class AnnotateWidget(QWidget):
     def _on_media_import_finished(self, worker: _MediaImportWorker) -> None:
         if self._media_import_worker is worker:
             self._media_import_worker = None
+            if self._media_import_progress is not None:
+                self._media_import_progress.close()
+                self._media_import_progress = None
 
     def _scan_media_directory(self, dir_path: str) -> tuple[List[str], List[str]]:
         image_files: List[str] = []
@@ -1931,41 +2160,38 @@ class AnnotateWidget(QWidget):
         if current is None:
             return
         self._save_current_annotations()
-        self._schedule_autosave()
         image_path = current.data(Qt.ItemDataRole.UserRole)
         self._current_image_path = image_path
         self._load_image(image_path)
-        if (self._scene.current_tool == "sam"
-                and self._sam_annotator is not None
-                and self._sam_annotator._predictor is not None):
-            self._sam_set_image_async(image_path)
+        self._schedule_autosave()
 
     def _load_image(self, image_path: str) -> None:
+        self._loaded_image_path = ""
+        self._loaded_image = QImage()
+        self._sam_encoded_image_path = ""
         self._scene.clear_annotations()
         # clear_annotations 已移除旧 pixmap item，重置引用避免悬空
         self._current_pixmap_item = None
         worker = self._image_load_worker
         if worker is not None:
-            try:
-                if worker.isRunning():
-                    self._pending_image_path = image_path
-                    worker.stop()
-                    return
-            except RuntimeError:
-                pass
+            self._pending_image_path = image_path
+            worker.stop()
+            return
         self._start_image_load(image_path)
 
     def _start_image_load(self, image_path: str) -> None:
-        worker = _ImageLoadWorker(image_path, parent=None)
+        if image_path != self._current_image_path:
+            return
+        masks = {ann.mask_png for ann in self._annotations_dict.get(image_path, ()) if ann.item_type == "mask"}
+        worker = _ImageLoadWorker(image_path, masks)
         worker.image_ready.connect(self._on_image_loaded)
         worker.error_signal.connect(self._on_image_load_error)
-        worker.finished.connect(worker.deleteLater)
         worker.finished.connect(lambda _worker=worker: self._on_image_load_finished(_worker))
         self._image_load_worker = worker
         worker.start()
 
-    def _on_image_loaded(self, image_path: str, image: QImage) -> None:
-        if image_path != self._current_image_path:
+    def _on_image_loaded(self, image_path: str, image: QImage, mask_regions=None) -> None:
+        if image_path != self._current_image_path or self._pending_image_path:
             return
         pixmap = QPixmap.fromImage(image)
         if pixmap.isNull():
@@ -1976,8 +2202,12 @@ class AnnotateWidget(QWidget):
         self._scene.setSceneRect(QRectF(pixmap.rect()))
 
         anns = self._annotations_dict.get(image_path, [])
-        self._scene.load_annotations(anns)
+        self._scene.load_annotations(anns, mask_regions=mask_regions)
+        self._loaded_image = image
+        self._loaded_image_path = image_path
         self._view.fit_to_item()
+        if self._scene.current_tool == "sam":
+            self._sam_set_image_async(image_path)
 
     def _on_image_load_error(self, image_path: str, message: str) -> None:
         if image_path != self._current_image_path:
@@ -1987,39 +2217,18 @@ class AnnotateWidget(QWidget):
             window.statusbar.showMessage(f"图片加载失败: {message}", 5000)
 
     def _on_image_load_finished(self, worker: _ImageLoadWorker) -> None:
-        if self._image_load_worker is worker:
-            self._image_load_worker = None
+        worker.deleteLater()
+        if self._image_load_worker is not worker:
+            return
+        self._image_load_worker = None
         pending_path = self._pending_image_path
         self._pending_image_path = ""
         if pending_path and pending_path == self._current_image_path:
-            QTimer.singleShot(0, lambda path=pending_path: self._start_image_load(path))
+            self._start_image_load(pending_path)
 
     def _save_current_annotations(self) -> None:
-        if self._current_image_path:
+        if self._loaded_image_path and self._loaded_image_path == self._current_image_path:
             self._annotations_dict[self._current_image_path] = self._scene.get_annotations()
-            self._journal_dirty_paths.add(self._current_image_path)
-
-    def keyPressEvent(self, event) -> None:
-        if event.key() == Qt.Key.Key_Up:
-            row = self._image_list_widget.currentRow()
-            if row > 0:
-                self._image_list_widget.setCurrentRow(row - 1)
-            return
-        elif event.key() == Qt.Key.Key_Down:
-            row = self._image_list_widget.currentRow()
-            if row < self._image_list_widget.count() - 1:
-                self._image_list_widget.setCurrentRow(row + 1)
-            return
-
-        if self._scene.current_tool == "sam":
-            if event.key() == Qt.Key.Key_Return or event.key() == Qt.Key.Key_Enter:
-                self._sam_predict_async()
-                return
-            elif event.key() == Qt.Key.Key_Escape:
-                self._scene.clear_sam_points()
-                self._scene.set_tool("select")
-                return
-        super().keyPressEvent(event)
 
     def _clear_imported_images(self) -> None:
         if not self._image_list:
@@ -2045,6 +2254,8 @@ class AnnotateWidget(QWidget):
         self._journal_list_dirty = True
         self._thumbnail_rows.clear()
         self._current_image_path = ""
+        self._loaded_image_path = ""
+        self._loaded_image = QImage()
         self._image_list_widget.clear()
         self._scene.clear_annotations()
         self._current_pixmap_item = None
@@ -2137,128 +2348,117 @@ class AnnotateWidget(QWidget):
         except Exception:
             pass
 
+    def _select_sam_mode(self, action) -> None:
+        self._sam_preserve_holes = action.data()
+        self._btn_sam.setText(f"SAM：{action.text()}")
+        if self._scene.current_tool != "sam":
+            self._sam_annotate()
+        if self._scene.current_tool == "sam":
+            self._view.setFocus()
+
     def _sam_annotate(self) -> None:
         if not self._current_image_path:
             QMessageBox.warning(self, "提示", "请先选择一张图片")
             return
-        sam = self._get_sam_annotator()
-        if not sam.available:
-            QMessageBox.information(
-                self, "提示",
-                "请先安装 SAM 2:\npip install sam2\n\n"
-                "并下载模型权重:\nhttps://github.com/facebookresearch/segment-anything-2#download-checkpoints"
-            )
+        sam = self._sam_annotator
+        if self._sam_worker is not None or self._yolo_sam_worker is not None or self._download_worker is not None:
             return
-        if sam._predictor is None:
-            model_info = None
-            # SAM2 模型统一存到 system_model/sam2/
-            from yolo26_app.core.bundled_models import bundled_search_dirs
-            from yolo26_app.core.paths import SYSTEM_MODEL_SUBDIRS
-            sam2_dir = str(SYSTEM_MODEL_SUBDIRS["sam2"])
-            os.makedirs(sam2_dir, exist_ok=True)
-            scan_dirs = bundled_search_dirs("sam2")
-            for d in scan_dirs:
-                model_info = sam.scan_model_file(d)
-                if model_info:
-                    break
-            if model_info and not sam.verify_official_model_file(
-                model_info[0],
-                model_info[1],
-            ):
-                QMessageBox.warning(
-                    self,
-                    "模型校验失败",
-                    "系统模型目录中的 SAM2 权重未通过官方 SHA-256 校验。"
-                    "该文件不会被自动加载，请重新下载或手动确认可信模型。",
-                )
-                model_info = None
-            # device 需在创建下载 worker 之前计算，确保下载完成回调 lambda 可引用
-            import torch
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            if model_info:
-                model_path, model_type, config_path = model_info
-            else:
-                start_dir = scan_dirs[0] if scan_dirs else ""
-                from yolo26_app.core.auto_annotator import (
-                    SAM2_MODEL_SHA256,
-                    SAM2_MODEL_URLS,
-                )
-                model_names = list(SAM2_MODEL_URLS.keys())
-                choice, ok = QInputDialog.getItem(
-                    self, "SAM 2 模型",
-                    "未找到 SAM 2 模型文件。\n请选择要下载的模型或点击取消手动选择：",
-                    model_names, 0, False
-                )
-                if ok and choice:
-                    url = SAM2_MODEL_URLS[choice]
-                    save_dir = scan_dirs[0] if scan_dirs else os.getcwd()
-                    save_path = os.path.join(save_dir, f"{choice}.pt")
-                    progress_dlg = QProgressDialog(f"正在下载 {choice}...", "取消", 0, 100, self)
-                    progress_dlg.setWindowModality(Qt.WindowModality.WindowModal)
-                    worker = _ModelDownloadWorker(
-                        url,
-                        save_path,
-                        SAM2_MODEL_SHA256[choice],
-                        parent=None,
-                    )
-                    worker.progress.connect(progress_dlg.setValue)
-                    worker.completed.connect(
-                        lambda p: (
-                            progress_dlg.close(),
-                            self._on_sam_model_downloaded(p, sam, device),
-                        )
-                    )
-                    worker.error.connect(
-                        lambda e: (
-                            progress_dlg.close(),
-                            QMessageBox.warning(self, "下载失败", str(e)),
-                        )
-                    )
-                    progress_dlg.canceled.connect(worker.stop)
-                    worker.finished.connect(worker.deleteLater)
-                    worker.finished.connect(
-                        lambda _worker=worker: self._on_download_worker_finished(_worker)
-                    )
-                    self._download_worker = worker
-                    worker.start()
-                    progress_dlg.exec()
-                    return
-                model_path, _ = QFileDialog.getOpenFileName(
-                    self, "选择 SAM 2 模型权重", start_dir, "PyTorch Weights (*.pt *.pth)"
-                )
-                if not model_path:
-                    return
-                trusted = QMessageBox.warning(
-                    self,
-                    "确认模型来源",
-                    "PyTorch 权重可能在加载时执行序列化代码。"
-                    "请仅打开由你训练或来自可信官方来源的模型。",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                    QMessageBox.StandardButton.Cancel,
-                )
-                if trusted != QMessageBox.StandardButton.Yes:
-                    return
-                config_path = "configs/sam2.1/sam2.1_hiera_s.yaml"
-                filename = os.path.basename(model_path).lower()
-                if "hiera_l" in filename or "hiera-large" in filename:
-                    config_path = "configs/sam2.1/sam2.1_hiera_l.yaml"
-                elif "hiera_b" in filename or "hiera-base" in filename:
-                    config_path = "configs/sam2.1/sam2.1_hiera_b+.yaml"
-                elif "hiera_t" in filename or "hiera-tiny" in filename:
-                    config_path = "configs/sam2.1/sam2.1_hiera_t.yaml"
+        if sam is None or sam._predictor is None:
             window = self.window()
             if hasattr(window, "statusbar"):
-                window.statusbar.showMessage("SAM 2 正在加载模型...")
-            QApplication.processEvents()
-            if not sam.load_model(model_path, config_path, device):
-                QMessageBox.critical(self, "错误", "SAM 模型加载失败")
-                if hasattr(window, "statusbar"):
-                    window.statusbar.showMessage("就绪")
-                return
-            if hasattr(window, "statusbar"):
-                window.statusbar.showMessage("SAM 2 模型加载完成")
+                window.statusbar.showMessage("SAM 2 正在检查并加载模型...")
+            self._start_sam_worker(_SamWorker(sam, task="prepare_model"))
+        else:
+            self._enter_sam_mode()
+
+    def _on_sam_model_prepared(self, scan_dirs, device, invalid, loaded) -> None:
+        if loaded:
+            self._enter_sam_mode()
+            return
+        if invalid:
+            QMessageBox.warning(
+                self, "模型校验失败",
+                "系统模型目录中的 SAM2 权重未通过官方 SHA-256 校验。"
+                "请重新下载或手动确认可信模型。",
+            )
+        sam = self._sam_annotator
+        start_dir = scan_dirs[0] if scan_dirs else ""
+        from yolo26_app.core.auto_annotator import (
+            SAM2_MODEL_SHA256,
+            SAM2_MODEL_URLS,
+        )
+        model_names = list(SAM2_MODEL_URLS.keys())
+        choice, ok = QInputDialog.getItem(
+            self, "SAM 2 模型",
+            "未找到 SAM 2 模型文件。\n请选择要下载的模型或点击取消手动选择：",
+            model_names, 0, False
+        )
+        if ok and choice:
+            url = SAM2_MODEL_URLS[choice]
+            save_dir = scan_dirs[0] if scan_dirs else os.getcwd()
+            save_path = os.path.join(save_dir, f"{choice}.pt")
+            progress_dlg = QProgressDialog(f"正在下载 {choice}...", "取消", 0, 100, self)
+            progress_dlg.setWindowModality(Qt.WindowModality.WindowModal)
+            worker = _ModelDownloadWorker(
+                url,
+                save_path,
+                SAM2_MODEL_SHA256[choice],
+                parent=None,
+            )
+            worker.progress.connect(progress_dlg.setValue)
+            worker.completed.connect(
+                lambda p: (
+                    progress_dlg.close(),
+                    self._on_sam_model_downloaded(p, sam, device),
+                )
+            )
+            worker.error.connect(
+                lambda e: (
+                    progress_dlg.close(),
+                    QMessageBox.warning(self, "下载失败", str(e)),
+                )
+            )
+            progress_dlg.canceled.connect(worker.stop)
+            worker.finished.connect(worker.deleteLater)
+            worker.finished.connect(
+                lambda _worker=worker: self._on_download_worker_finished(_worker)
+            )
+            self._download_worker = worker
+            worker.start()
+            progress_dlg.exec()
+            return
+        model_path, _ = QFileDialog.getOpenFileName(
+            self, "选择 SAM 2 模型权重", start_dir, "PyTorch Weights (*.pt *.pth)"
+        )
+        if not model_path:
+            return
+        trusted = QMessageBox.warning(
+            self,
+            "确认模型来源",
+            "PyTorch 权重可能在加载时执行序列化代码。"
+            "请仅打开由你训练或来自可信官方来源的模型。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if trusted != QMessageBox.StandardButton.Yes:
+            return
+        config_path = "configs/sam2.1/sam2.1_hiera_s.yaml"
+        filename = os.path.basename(model_path).lower()
+        if "hiera_l" in filename or "hiera-large" in filename:
+            config_path = "configs/sam2.1/sam2.1_hiera_l.yaml"
+        elif "hiera_b" in filename or "hiera-base" in filename:
+            config_path = "configs/sam2.1/sam2.1_hiera_b+.yaml"
+        elif "hiera_t" in filename or "hiera-tiny" in filename:
+            config_path = "configs/sam2.1/sam2.1_hiera_t.yaml"
+        self._load_sam_model_async(sam, model_path, config_path, device)
+
+    def _enter_sam_mode(self) -> None:
+        if not self._current_image_path:
+            return
+        sam = self._sam_annotator
         self._scene.set_sam_annotator(sam)
         self._scene.set_tool("sam")
+        self._view.setFocus()
         self._sam_set_image_async(self._current_image_path)
         if not self._sam_instructions_shown:
             self._sam_instructions_shown = True
@@ -2267,34 +2467,21 @@ class AnnotateWidget(QWidget):
                 "已进入 SAM 2 分割模式\n\n"
                 "左键点击 = 前景点（绿色）\n"
                 "右键点击 = 背景点（红色）\n"
-                "按 Enter 键确认分割\n"
-                "按 Esc 键取消"
+                f"按 {self._shortcut_text('confirm')} 完成当前物品的标注，随后可标注下一个物品\n"
+                f"按 {self._shortcut_text('cancel')} 取消当前提示点"
             )
 
     def _on_sam_model_downloaded(self, model_path: str, sam: 'SAMAnnotator', device: str) -> None:
-        model_info = sam.scan_model_file(os.path.dirname(model_path))
-        if model_info:
-            _, _, config_path = model_info
-        else:
-            config_path = "configs/sam2.1/sam2.1_hiera_s.yaml"
+        model_name = os.path.splitext(os.path.basename(model_path))[0]
+        config_path = f"configs/sam2.1/{model_name}.yaml"
+        self._load_sam_model_async(sam, model_path, config_path, device)
+
+    def _load_sam_model_async(self, sam, model_path, config_path, device) -> None:
         window = self.window()
-        window.statusbar.showMessage("SAM 2 正在加载模型...")
-        if sam.load_model(model_path, config_path, device):
-            window.statusbar.showMessage("SAM 2 模型加载完成")
-            self._scene.set_sam_annotator(sam)
-            self._scene.current_tool = "sam"
-            self._sam_set_image_async(self._current_image_path)
-            QMessageBox.information(
-                self, "SAM 2 分割",
-                "已进入 SAM 2 分割模式\n\n"
-                "左键点击：添加前景点\n"
-                "右键点击：添加背景点\n"
-                "双击：确认分割结果\n"
-                "Esc：取消当前分割\n"
-                "↑↓键：切换图片"
-            )
-        else:
-            QMessageBox.warning(self, "错误", "SAM 2 模型加载失败")
+        if hasattr(window, "statusbar"):
+            window.statusbar.showMessage("SAM 2 正在加载模型...")
+        self._sam_encoded_image_path = ""
+        self._start_sam_worker(_SamWorker(sam, task="load_model", image=(model_path, config_path, device)))
 
     def _on_download_worker_finished(self, worker: _ModelDownloadWorker) -> None:
         if self._download_worker is worker:
@@ -2345,7 +2532,11 @@ class AnnotateWidget(QWidget):
         if not ok or not text.strip():
             return
         worker = _DinoWorker(dino, self._current_image_path, text.strip())
-        worker.done_signal.connect(self._on_dino_done)
+        project = self._current_project_config()
+        worker.done_signal.connect(
+            lambda annotations, path=self._current_image_path: self._on_dino_done(path, annotations)
+            if self._current_project_config() is project else None
+        )
         worker.error_signal.connect(
             lambda msg: QMessageBox.warning(self, "检测失败", msg)
         )
@@ -2357,10 +2548,13 @@ class AnnotateWidget(QWidget):
             window.statusbar.showMessage("正在检测...")
         worker.start()
 
-    def _on_dino_done(self, annotations) -> None:
-        self._scene.load_annotations(annotations)
-        self._annotations_dict[self._current_image_path] = annotations
-        self._journal_dirty_paths.add(self._current_image_path)
+    def _on_dino_done(self, image_path: str, annotations) -> None:
+        if image_path not in self._image_list:
+            return
+        if image_path == self._loaded_image_path:
+            self._scene.load_annotations(annotations)
+        self._annotations_dict[image_path] = annotations
+        self._journal_dirty_paths.add(image_path)
         self._schedule_autosave()
         window = self.window()
         if hasattr(window, "statusbar"):
@@ -2395,7 +2589,6 @@ class AnnotateWidget(QWidget):
         if not self._image_list:
             QMessageBox.warning(self, "提示", "请先导入图片")
             return
-        # 自定义对话框:置信度 + SAM2 复选框
         dialog = QDialog(self)
         dialog.setWindowTitle("批量检测")
         form = QFormLayout(dialog)
@@ -2404,10 +2597,12 @@ class AnnotateWidget(QWidget):
         conf_spin.setSingleStep(0.05)
         conf_spin.setValue(0.25)
         conf_spin.setDecimals(2)
-        sam_check = QCheckBox("使用 SAM2 生成精确掩码(polygon)", dialog)
-        sam_check.setChecked(False)
+        sam_mode = QComboBox(dialog)
+        sam_mode.addItem("不使用 SAM2")
+        sam_mode.addItem("正常分割", False)
+        sam_mode.addItem("镂空分割", True)
         form.addRow("置信度阈值:", conf_spin)
-        form.addRow(sam_check)
+        form.addRow("SAM2 分割模式", sam_mode)
         button_box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, dialog
         )
@@ -2417,15 +2612,15 @@ class AnnotateWidget(QWidget):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         conf = conf_spin.value()
-        use_sam = sam_check.isChecked()
+        use_sam = sam_mode.currentIndex() != 0
         # SAM2 就绪性校验
         sam_predictor = None
         if use_sam:
-            sam_annotator = self._get_sam_annotator()
-            if not sam_annotator.available:
-                QMessageBox.warning(self, "SAM2 未安装", "请先安装 SAM 2:\n  pip install sam2\n并在标注区加载 SAM2 模型")
+            if self._sam_worker is not None and self._sam_worker.isRunning():
+                QMessageBox.information(self, "提示", "请等待当前 SAM 分割操作完成")
                 return
-            if sam_annotator._predictor is None:
+            sam_annotator = self._sam_annotator
+            if sam_annotator is None or sam_annotator._predictor is None:
                 QMessageBox.warning(self, "SAM2 未加载", "请先在标注区点击 SAM 分割按钮加载 SAM2 模型")
                 return
             sam_predictor = sam_annotator._predictor
@@ -2436,20 +2631,27 @@ class AnnotateWidget(QWidget):
         progress.setMinimumDuration(0)
         self._batch_progress = progress
         if use_sam:
-            self._yolo_sam_worker = _YoloSamBatchWorker(self._image_list, yolo, sam_predictor, conf)
+            self._sam_encoded_image_path = ""
+            self._yolo_sam_worker = _YoloSamBatchWorker(
+                self._image_list[:], yolo, sam_predictor, conf, preserve_holes=sam_mode.currentData(),
+            )
             worker = self._yolo_sam_worker
         else:
-            self._batch_worker = _BatchDetectWorker(self._image_list, yolo, conf)
+            self._batch_worker = _BatchDetectWorker(self._image_list[:], yolo, conf)
             worker = self._batch_worker
         worker.progress_signal.connect(progress.setValue)
-        worker.done_signal.connect(self._on_batch_done)
+        project = self._current_project_config()
+        worker.done_signal.connect(
+            lambda results, total: self._on_batch_done(results, total)
+            if self._current_project_config() is project and not worker._stop_flag else None
+        )
         worker.error_signal.connect(
             lambda msg: QMessageBox.critical(self, "错误", msg)
         )
         progress.canceled.connect(worker.stop)
-        worker.start()
         worker.finished.connect(worker.deleteLater)
         worker.finished.connect(self._on_batch_worker_finished)
+        worker.start()
 
     def _on_batch_done(self, results_dict: dict, total: int) -> None:
         if self._batch_progress is not None:
@@ -2458,14 +2660,9 @@ class AnnotateWidget(QWidget):
         for img_path, anns in results_dict.items():
             self._annotations_dict[img_path] = anns
             self._journal_dirty_paths.add(img_path)
-        if self._current_image_path in self._annotations_dict:
-            self._scene.clear_annotations()
-            for ann in self._annotations_dict[self._current_image_path]:
-                self._scene._annotations.append(ann)
-                self._scene._draw_annotation(ann, len(self._scene._annotations) - 1)
-            self._scene.annotations_changed.emit()
-        else:
-            self._schedule_autosave()
+        if self._loaded_image_path in results_dict:
+            self._scene.load_annotations(results_dict[self._loaded_image_path])
+        self._schedule_autosave()
         detected_count = len(results_dict)
         QMessageBox.information(
             self, "逐帧检测完成",
@@ -2476,6 +2673,11 @@ class AnnotateWidget(QWidget):
         """批量检测 worker 完成时清理引用,避免 Python/C++ 对象生命周期不同步。"""
         self._batch_worker = None
         self._yolo_sam_worker = None
+        if self._batch_progress is not None:
+            self._batch_progress.close()
+            self._batch_progress = None
+        if self._scene.current_tool == "sam":
+            self._sam_set_image_async(self._loaded_image_path)
 
     def _generate_default_dataset_name(self, datasets_dir: Path) -> str:
         """扫描 datasets 目录,生成不冲突的 dataset1/dataset2/... 默认名称。"""
@@ -2523,7 +2725,7 @@ class AnnotateWidget(QWidget):
         flip_idx: Optional[List[int]] = None  # flip_idx 配置，默认不配置
 
         has_polygon = any(
-            a.item_type == "polygon"
+            a.item_type in ("polygon", "mask")
             for anns in self._annotations_dict.values()
             for a in anns
         )
@@ -2537,6 +2739,7 @@ class AnnotateWidget(QWidget):
             items = [
                 "detect — 多边形自动转为矩形框",
                 "segment — 保留多边形用于分割训练",
+                "mask — 无损导出 SAM 实例掩码（不含其他标注）",
                 "pose — 关键点姿态格式",
                 "obb — 旋转框格式 (cx cy w h angle)",
                 "classify — 分类任务（使用目录结构）",
@@ -2548,7 +2751,9 @@ class AnnotateWidget(QWidget):
             )
             if not ok:
                 return
-            if "segment" in item:
+            if item.startswith("mask"):
+                task = "mask"
+            elif "segment" in item:
                 task = "segment"
             elif "pose" in item:
                 task = "pose"
@@ -2678,8 +2883,11 @@ class AnnotateWidget(QWidget):
         if error:
             QMessageBox.critical(self, "导出失败", error)
         else:
-            msg = (f"导出完成!\n训练集: {stats['train_count']} 张"
-                   f"\n验证集: {stats['val_count']} 张\n跳过: {stats['skipped_count']} 张")
+            if "mask_count" in stats:
+                msg = f"无损掩码导出完成！包含 {stats['mask_count']} 张图片。"
+            else:
+                msg = (f"导出完成!\n训练集: {stats['train_count']} 张"
+                       f"\n验证集: {stats['val_count']} 张\n跳过: {stats['skipped_count']} 张")
             QMessageBox.information(self, "导出成功", msg)
 
     def _on_dataset_export_finished(self) -> None:
@@ -2696,17 +2904,28 @@ class AnnotateWidget(QWidget):
         return self._label_manager
 
     def set_project_config(self, config: Optional[ProjectConfig]) -> None:
+        self.request_stop_background_workers()
+        if self._project_load_worker is not None:
+            self._retired_project_load_workers.append(self._project_load_worker)
+            self._project_load_worker = None
+        self.setEnabled(config is None)
         self._autosave_timer.stop()
         self._current_image_path = ""
+        self._loaded_image_path = ""
+        self._loaded_image = QImage()
+        self._sam_encoded_image_path = ""
+        self._current_pixmap_item = None
         self._image_list.clear()
         self._annotations_dict.clear()
         self._journal_seq = 0
+        self._project_load_failed = False
         self._journal_error = None
         self._journal_dirty_paths.clear()
         self._journal_list_dirty = False
         self._thumbnail_rows.clear()
         self._first_thumbnail_recorded = False
         self._pending_list_paths.clear()
+        self._pending_selected_path = ""
         self._image_list_widget.clear()
         self._scene.clear_annotations()
         if config is None:
@@ -2715,8 +2934,10 @@ class AnnotateWidget(QWidget):
         self._label_manager.load_from_project(config)
         self._update_class_list()
         self._update_scene_colors()
-        self._load_annotations_from_project()
-        self._sync_media_index_async(config)
+        worker = _ProjectAnnotationsWorker(config)
+        self._project_load_worker = worker
+        worker.finished.connect(lambda: self._on_project_annotations_loaded(worker))
+        worker.start()
 
     def save_state(self) -> dict:
         self._save_current_annotations()
@@ -2734,6 +2955,8 @@ class AnnotateWidget(QWidget):
                 elif ann.item_type == "polygon" and ann.polygon is not None:
                     d["polygon"] = [[ann.polygon.at(i).x(), ann.polygon.at(i).y()]
                                     for i in range(ann.polygon.size())]
+                elif ann.item_type == "mask":
+                    d["mask_png"] = ann.mask_png
                 if ann.keypoints:
                     d["keypoints"] = [[pt.x(), pt.y()] for pt in ann.keypoints]
                 items.append(d)
@@ -2746,6 +2969,10 @@ class AnnotateWidget(QWidget):
         }
 
     def restore_state(self, state: dict) -> None:
+        for items in state.get("annotations", {}).values():
+            for item in items:
+                if item.get("item_type") == "mask":
+                    decode_mask(item.get("mask_png", ""))
         recovered_classes = [
             ClassItem.from_dict(item)
             for item in state.get("classes", [])
@@ -2776,6 +3003,7 @@ class AnnotateWidget(QWidget):
                     item_type=d.get("item_type", "rect"),
                     keypoints=keypoints,
                     angle=angle,
+                    mask_png=d.get("mask_png", ""),
                 ))
             self._annotations_dict[path] = anns
         self._image_list_widget.clear()
@@ -2811,6 +3039,8 @@ class AnnotateWidget(QWidget):
                 elif ann.item_type == "polygon" and ann.polygon is not None:
                     d["polygon"] = [[ann.polygon.at(i).x(), ann.polygon.at(i).y()]
                                     for i in range(ann.polygon.size())]
+                elif ann.item_type == "mask":
+                    d["mask_png"] = ann.mask_png
                 if ann.keypoints:
                     d["keypoints"] = [[pt.x(), pt.y()] for pt in ann.keypoints]
                 items.append(d)
@@ -2845,84 +3075,31 @@ class AnnotateWidget(QWidget):
         config = window.current_project_config
         if config is None:
             return
-        project_path = config.project_path
-        annotations_path = ProjectManager.get_annotations_path(config)
         try:
-            if annotations_path.exists():
-                with open(annotations_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            else:
-                data = {}
-            journal_path = Path(project_path) / "annotations.journal"
-            if recover_partial_tail(journal_path):
-                logger.warning("标注日志末尾不完整，原文件已备份并恢复完整记录")
-            data, self._journal_seq = replay_journal(data, journal_path)
-        except (json.JSONDecodeError, OSError, ValueError, RuntimeError) as exc:
+            snapshot = _read_project_annotations(config)
+        except RuntimeError as exc:
             self._journal_error = exc
-            raise RuntimeError(f"读取标注失败，已停止自动保存: {exc}") from exc
-        image_list = data.get("image_list", [])
-        # 相对路径还原为绝对路径，绝对路径直接用（老项目兼容）
-        restored_list = []
-        for p in image_list:
-            if os.path.isabs(p):
-                restored_list.append(p)
-            else:
-                restored_list.append(os.path.join(project_path, p))
-        image_list = restored_list
-        annotations_data = data.get("annotations", {})
-        # 批量收集所有需要检查的路径，一次性去重后用 os.scandir 批量验证，
-        # 避免 N+M 次独立 os.path.isfile 调用（每次都是独立系统调用）。
-        all_paths_to_check = set(image_list)
-        for path in annotations_data.keys():
-            if os.path.isabs(path):
-                all_paths_to_check.add(path)
-            else:
-                all_paths_to_check.add(os.path.join(project_path, path))
-        existing_files: set = set()
-        if all_paths_to_check:
-            # 按父目录分组，用 os.scandir 一次列出目录内容
-            dir_groups: dict = {}
-            for p in all_paths_to_check:
-                parent = os.path.dirname(p)
-                dir_groups.setdefault(parent, []).append(os.path.basename(p))
-            for dir_path, basenames in dir_groups.items():
-                try:
-                    existing_in_dir = {entry.name for entry in os.scandir(dir_path) if entry.is_file()}
-                    for bn in basenames:
-                        if bn in existing_in_dir:
-                            existing_files.add(os.path.join(dir_path, bn))
-                except OSError:
-                    pass
-        valid_images = [p for p in image_list if p in existing_files]
-        self._image_list = valid_images
-        self._annotations_dict.clear()
-        for path, items in annotations_data.items():
-            if os.path.isabs(path):
-                abs_path = path
-            else:
-                abs_path = os.path.join(project_path, path)
-            if abs_path not in existing_files:
-                continue
-            anns: List[AnnotationItem] = []
-            for d in items:
-                rect = QRectF(*d["rect"]) if "rect" in d else QRectF()
-                polygon = QPolygonF()
-                if "polygon" in d:
-                    for pt in d["polygon"]:
-                        polygon.append(QPointF(pt[0], pt[1]))
-                keypoints = [QPointF(pt[0], pt[1]) for pt in d.get("keypoints", [])]
-                # OBB 类型读取 angle(弧度),向后兼容老数据默认 0.0
-                angle = d.get("angle", 0.0) if d.get("item_type") == "obb" else 0.0
-                anns.append(AnnotationItem(
-                    class_index=d.get("class_index", 0),
-                    rect=rect,
-                    polygon=polygon if "polygon" in d else QPolygonF(),
-                    item_type=d.get("item_type", "rect"),
-                    keypoints=keypoints,
-                    angle=angle,
-                ))
-            self._annotations_dict[abs_path] = anns
-        current_path = data.get("current_image_path", "")
-        if current_path and not os.path.isabs(current_path):
-            current_path = os.path.join(project_path, current_path)
+            raise
+        self._apply_project_annotations(snapshot)
+
+    def _apply_project_annotations(self, snapshot) -> None:
+        self._journal_seq, self._image_list, self._annotations_dict, current_path = snapshot
         self._populate_image_list_batched(self._image_list, current_path)
+
+    def _on_project_annotations_loaded(self, worker) -> None:
+        worker.deleteLater()
+        if self._project_load_worker is not worker:
+            self._retired_project_load_workers.remove(worker)
+            return
+        self._project_load_worker = None
+        if worker.cancelled:
+            self._project_load_failed = True
+            return
+        if worker.error is not None:
+            self._project_load_failed = True
+            self._journal_error = worker.error
+            QMessageBox.warning(self, "读取项目标注失败", str(worker.error))
+            return
+        self.setEnabled(True)
+        self._apply_project_annotations(worker.snapshot)
+        self._sync_media_index_async(worker.config)

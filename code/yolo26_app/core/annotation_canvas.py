@@ -4,7 +4,7 @@ from typing import List, Optional
 from dataclasses import dataclass, field
 
 from PyQt6.QtCore import Qt, QObject, pyqtSignal, QPointF, QRectF
-from PyQt6.QtGui import QPen, QBrush, QColor, QPolygonF, QPainter, QKeyEvent
+from PyQt6.QtGui import QPen, QBrush, QColor, QPolygonF, QPainter, QImage, QPixmap
 from PyQt6.QtWidgets import (
     QGraphicsScene,
     QGraphicsView,
@@ -17,6 +17,8 @@ from PyQt6.QtWidgets import (
     QGraphicsSceneMouseEvent,
     QGraphicsSceneWheelEvent,
 )
+
+from yolo26_app.core.mask import decode_mask, encode_mask
 
 # 工具类型常量(与现有字符串字面量保持兼容,作为别名使用)
 TOOL_SELECT = "select"
@@ -36,6 +38,32 @@ class AnnotationItem:
     keypoints: List[QPointF] = field(default_factory=list)
     # OBB 旋转角度(弧度),仅 item_type == "obb" 时使用,默认 0.0 向后兼容 rect
     angle: float = 0.0
+    mask_png: str = ""
+
+
+def sam_mask_annotation(mask, class_index: int, *, preserve_holes: bool = False,
+                        epsilon_ratio: float = 0.005, max_points: int | None = None) -> AnnotationItem | None:
+    import cv2
+    import numpy as np
+
+    mask = np.asarray(mask)
+    if mask.ndim != 2 or not mask.size:
+        return None
+    if preserve_holes:
+        if not np.any(mask):
+            return None
+        return AnnotationItem(class_index, item_type="mask", mask_png=encode_mask(mask))
+
+    binary = (mask != 0).astype(np.uint8)
+    contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    largest = max(contours, key=cv2.contourArea)
+    points = cv2.approxPolyDP(largest, epsilon_ratio * cv2.arcLength(largest, True), True).reshape(-1, 2)
+    if len(points) < 3 or (max_points is not None and len(points) > max_points):
+        return None
+    polygon = QPolygonF([QPointF(float(x), float(y)) for x, y in points])
+    return AnnotationItem(class_index, item_type="polygon", polygon=polygon)
 
 
 def _clone_annotation(annotation: AnnotationItem) -> AnnotationItem:
@@ -47,7 +75,16 @@ def _clone_annotation(annotation: AnnotationItem) -> AnnotationItem:
         item_type=annotation.item_type,
         keypoints=[QPointF(point) for point in annotation.keypoints],
         angle=annotation.angle,
+        mask_png=annotation.mask_png,
     )
+
+
+def decode_mask_region(mask_png: str):
+    import cv2
+
+    mask = decode_mask(mask_png)
+    x, y, width, height = cv2.boundingRect(mask)
+    return x, y, mask[y:y + height, x:x + width].copy()
 
 
 class _SignalHolder(QObject):
@@ -61,6 +98,7 @@ class AnnotationScene(QGraphicsScene):
         self._current_class_index: int = 0
         self._annotations: list[AnnotationItem] = []
         self._graphics_items: list = []
+        self._mask_regions: dict = {}
         self._signal_holder = _SignalHolder()
         self.annotations_changed = self._signal_holder.annotations_changed
 
@@ -136,6 +174,15 @@ class AnnotationScene(QGraphicsScene):
 
     def set_current_class(self, index: int) -> None:
         self._current_class_index = index
+        if self._current_tool == TOOL_SELECT and 0 <= self._selected_index < len(self._annotations):
+            ann = self._annotations[self._selected_index]
+            if ann.item_type == "mask" and ann.class_index != index:
+                previous = _clone_annotation(ann)
+                ann.class_index = index
+                self._undo_stack.append(("modify", self._selected_index, previous, _clone_annotation(ann)))
+                self._redo_stack.clear()
+                self._redraw_at(self._selected_index)
+                self.annotations_changed.emit()
 
     def set_sam_annotator(self, annotator) -> None:
         self._sam_annotator = annotator
@@ -412,23 +459,7 @@ class AnnotationScene(QGraphicsScene):
             self._finish_keypoint()
             return
         if self._current_tool == "polygon" and len(self._polygon_points) >= 3:
-            polygon = QPolygonF(self._polygon_points)
-            ann = AnnotationItem(
-                class_index=self._current_class_index,
-                polygon=polygon,
-                item_type="polygon",
-            )
-            self._annotations.append(ann)
-            if self._temp_polygon_item is not None:
-                self.removeItem(self._temp_polygon_item)
-                self._temp_polygon_item = None
-            self._polygon_points.clear()
-            self._draw_annotation(ann, len(self._annotations) - 1)
-            self._undo_stack.append(("add", len(self._annotations) - 1, ann))
-            self._redo_stack.clear()
-            if len(self._undo_stack) > 50:
-                self._undo_stack.pop(0)
-            self.annotations_changed.emit()
+            self.finish_polygon()
             return
         # select 工具下双击多边形边 → 在最近的边上插入新顶点
         if self._current_tool == TOOL_SELECT and self._selected_index >= 0:
@@ -549,39 +580,33 @@ class AnnotationScene(QGraphicsScene):
             return None, None
         points = [[p.x(), p.y()] for p in self._sam_points]
         labels = list(self._sam_labels)
-        self.clear_sam_points()
         return points, labels
 
-    def apply_sam_result(self, masks, scores) -> None:
+    def apply_sam_result(self, masks, scores, *, preserve_holes: bool = False) -> bool:
         import numpy as np
-        import cv2
         if masks is None or len(masks) == 0:
-            return
-        best_idx = np.argmax(scores)
-        mask = masks[best_idx].astype(np.uint8)
-        h, w = mask.shape
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not contours:
-            return
-        largest = max(contours, key=cv2.contourArea)
-        epsilon = 0.005 * cv2.arcLength(largest, True)
-        approx = cv2.approxPolyDP(largest, epsilon, True)
-        points = []
-        for pt in approx:
-            points.append(QPointF(float(pt[0][0]), float(pt[0][1])))
-        if len(points) >= 3:
-            ann = AnnotationItem(
-                class_index=self._current_class_index,
-                polygon=QPolygonF(points),
-                item_type="polygon",
-            )
-            self._annotations.append(ann)
-            self._draw_annotation(ann, len(self._annotations) - 1)
-            self._undo_stack.append(("add", len(self._annotations) - 1, ann))
-            self._redo_stack.clear()
-            if len(self._undo_stack) > 50:
-                self._undo_stack.pop(0)
-            self.annotations_changed.emit()
+            return False
+        ann = sam_mask_annotation(
+            masks[np.argmax(scores)], self._current_class_index, preserve_holes=preserve_holes,
+        )
+        if ann is None:
+            return False
+        self._annotations.append(ann)
+        index = len(self._annotations) - 1
+        self._draw_annotation(ann, index)
+        self._undo_stack.append(("add", index, ann))
+        self._redo_stack.clear()
+        if len(self._undo_stack) > 50:
+            self._undo_stack.pop(0)
+        self.annotations_changed.emit()
+        return True
+
+    def _mask_region(self, mask_png: str):
+        region = self._mask_regions.get(mask_png)
+        if region is None:
+            region = decode_mask_region(mask_png)
+            self._mask_regions[mask_png] = region
+        return region
 
     def _select_at(self, pos: QPointF) -> None:
         old_index = self._selected_index
@@ -594,6 +619,12 @@ class AnnotationScene(QGraphicsScene):
             elif ann.item_type == "polygon" and ann.polygon.containsPoint(pos, Qt.FillRule.OddEvenFill):
                 self._selected_index = i
                 break
+            elif ann.item_type == "mask":
+                left, top, mask = self._mask_region(ann.mask_png)
+                x, y = math.floor(pos.x()) - left, math.floor(pos.y()) - top
+                if 0 <= y < mask.shape[0] and 0 <= x < mask.shape[1] and mask[y, x]:
+                    self._selected_index = i
+                    break
             elif ann.item_type == "keypoint" and ann.rect.contains(pos):
                 self._selected_index = i
                 break
@@ -611,6 +642,8 @@ class AnnotationScene(QGraphicsScene):
             for item in self._graphics_items[old_index]:
                 if isinstance(item, (QGraphicsRectItem, QGraphicsPolygonItem)):
                     item.setPen(pen)
+                elif isinstance(item, QGraphicsPixmapItem):
+                    item.setOpacity(0.5)
 
         if self._selected_index != -1 and self._selected_index < len(self._graphics_items) and self._graphics_items[self._selected_index] is not None:
             ann = self._annotations[self._selected_index]
@@ -619,6 +652,8 @@ class AnnotationScene(QGraphicsScene):
             for item in self._graphics_items[self._selected_index]:
                 if isinstance(item, (QGraphicsRectItem, QGraphicsPolygonItem)):
                     item.setPen(pen)
+                elif isinstance(item, QGraphicsPixmapItem):
+                    item.setOpacity(1.0)
 
         # 选中状态变化后,根据新选中是否为 polygon 显示/隐藏顶点句柄
         if self._selected_index != -1:
@@ -652,6 +687,20 @@ class AnnotationScene(QGraphicsScene):
             item.setPen(pen)
             brush = QBrush(QColor(color.red(), color.green(), color.blue(), 40))
             item.setBrush(brush)
+            item.setData(0, index)
+            self.addItem(item)
+            items_added.append(item)
+        elif ann.item_type == "mask":
+            import numpy as np
+
+            x, y, mask = self._mask_region(ann.mask_png)
+            rgba = np.zeros((*mask.shape, 4), dtype=np.uint8)
+            rgba[:, :, :3] = (color.red(), color.green(), color.blue())
+            rgba[:, :, 3] = (mask != 0).astype(np.uint8) * 80
+            image = QImage(rgba.data, mask.shape[1], mask.shape[0], rgba.strides[0], QImage.Format.Format_RGBA8888)
+            item = QGraphicsPixmapItem(QPixmap.fromImage(image))
+            item.setOffset(x, y)
+            item.setOpacity(1.0 if index == self._selected_index else 0.5)
             item.setData(0, index)
             self.addItem(item)
             items_added.append(item)
@@ -702,6 +751,8 @@ class AnnotationScene(QGraphicsScene):
         if ann.item_type == "rect" or ann.item_type == "obb":
             pos_x = ann.rect.left()
             pos_y = ann.rect.top() - 20
+        elif ann.item_type == "mask":
+            pos_x, pos_y = x, y - 20
         else:
             pos_x = ann.polygon.boundingRect().left()
             pos_y = ann.polygon.boundingRect().top() - 20
@@ -769,6 +820,8 @@ class AnnotationScene(QGraphicsScene):
             self._draw_annotation(self._annotations[index], index)
 
     def _redraw_all(self) -> None:
+        visible_masks = {ann.mask_png for ann in self._annotations if ann.item_type == "mask"}
+        self._mask_regions = {key: region for key, region in self._mask_regions.items() if key in visible_masks}
         # 遍历 _graphics_items 精确移除标注图元
         for items in self._graphics_items:
             if items is None:
@@ -784,6 +837,7 @@ class AnnotationScene(QGraphicsScene):
     def undo(self) -> None:
         if not self._undo_stack:
             return
+        self.clear_sam_points()
         entry = self._undo_stack.pop()
         action_type = entry[0]
         if action_type == "modify":
@@ -806,17 +860,18 @@ class AnnotationScene(QGraphicsScene):
                 self._selected_index = -1
                 self._redraw_all()
                 self.annotations_changed.emit()
-                self._redo_stack.append(("delete", index, ann))
+                self._redo_stack.append(("add", index, ann))
             elif action_type == "delete":
                 self._annotations.insert(index, ann)
                 self._selected_index = -1
                 self._redraw_all()
                 self.annotations_changed.emit()
-                self._redo_stack.append(("add", index, ann))
+                self._redo_stack.append(("delete", index, ann))
 
     def redo(self) -> None:
         if not self._redo_stack:
             return
+        self.clear_sam_points()
         entry = self._redo_stack.pop()
         action_type = entry[0]
         if action_type == "modify":
@@ -838,17 +893,18 @@ class AnnotationScene(QGraphicsScene):
                 self._selected_index = -1
                 self._redraw_all()
                 self.annotations_changed.emit()
-                self._undo_stack.append(("delete", index, ann))
+                self._undo_stack.append(("add", index, ann))
             elif action_type == "delete":
                 if 0 <= index < len(self._annotations):
                     self._annotations.pop(index)
                 self._selected_index = -1
                 self._redraw_all()
                 self.annotations_changed.emit()
-                self._undo_stack.append(("add", index, ann))
+                self._undo_stack.append(("delete", index, ann))
 
     def delete_selected(self) -> None:
         if 0 <= self._selected_index < len(self._annotations):
+            self.clear_sam_points()
             deleted_ann = self._annotations[self._selected_index]
             self._undo_stack.append(("delete", self._selected_index, deleted_ann))
             self._redo_stack.clear()
@@ -861,6 +917,7 @@ class AnnotationScene(QGraphicsScene):
 
     def clear_annotations(self) -> None:
         self._annotations.clear()
+        self._mask_regions.clear()
         self._graphics_items.clear()
         self._selected_index = -1
         self._undo_stack.clear()
@@ -873,24 +930,33 @@ class AnnotationScene(QGraphicsScene):
     def get_annotations(self) -> list[AnnotationItem]:
         return list(self._annotations)
 
-    def load_annotations(self, annotations: list[AnnotationItem]) -> None:
+    def load_annotations(self, annotations: list[AnnotationItem], *, mask_regions=None) -> None:
         self._annotations = list(annotations)
+        if mask_regions is not None:
+            self._mask_regions = mask_regions
+        self._undo_stack.clear()
+        self._redo_stack.clear()
         self._selected_index = -1
         self._cancel_drawing()
         self._redraw_all()
 
-    def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.key() == Qt.Key.Key_Z and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-                self.redo()
-            else:
-                self.undo()
-        elif event.key() == Qt.Key.Key_Delete:
-            self.delete_selected()
-        elif event.key() == Qt.Key.Key_Return and self._current_tool == "keypoint":
-            if len(self._keypoint_points) >= 1:
-                self._finish_keypoint()
-        super().keyPressEvent(event)
+    def finish_polygon(self) -> None:
+        if len(self._polygon_points) < 3:
+            return
+        ann = AnnotationItem(class_index=self._current_class_index,
+                             polygon=QPolygonF(self._polygon_points), item_type="polygon")
+        self._annotations.append(ann)
+        if self._temp_polygon_item is not None:
+            self.removeItem(self._temp_polygon_item)
+            self._temp_polygon_item = None
+        self._polygon_points.clear()
+        index = len(self._annotations) - 1
+        self._draw_annotation(ann, index)
+        self._undo_stack.append(("add", index, ann))
+        self._redo_stack.clear()
+        if len(self._undo_stack) > 50:
+            self._undo_stack.pop(0)
+        self.annotations_changed.emit()
 
 
 class AnnotationView(QGraphicsView):

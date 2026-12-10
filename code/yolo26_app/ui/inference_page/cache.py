@@ -52,17 +52,29 @@ def read_batch(path):
     return data
 
 
-def list_batches(root):
+def list_batches(root, *, summaries=False):
     if not root.is_dir():
         return []
     batches = []
     for path in root.iterdir():
         try:
-            data = read_batch(path)
+            if path.is_symlink() or not _BATCH_NAME.fullmatch(path.name):
+                continue
+            if summaries and (path / "summary.json").is_file():
+                if not (path / "manifest.json").is_file():
+                    continue
+                with (path / "summary.json").open(encoding="utf-8") as stream:
+                    data = json.load(stream)
+                if type(data["count"]) is not int or data["count"] < 1:
+                    continue
+            else:
+                data = read_batch(path)
+                if summaries:
+                    data = {"count": len(data["images"])}
             batches.append((path, data))
         except (OSError, ValueError, KeyError, TypeError):
             continue
-    return sorted(batches, key=lambda item: item[0].name, reverse=True)
+    return sorted(batches, key=lambda item: item[0].name.split("_", 1)[1], reverse=True)
 
 
 def delete_batch(root, path):

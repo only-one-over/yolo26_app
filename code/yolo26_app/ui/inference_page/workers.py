@@ -1,6 +1,11 @@
 import json
+import os
 import shutil
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Condition
+from time import monotonic
 from typing import Optional
 
 import cv2
@@ -9,7 +14,7 @@ from PyQt6.QtCore import QMutex, QObject, QThread, QWaitCondition, pyqtSignal
 
 from yolo26_app.core.logger import get_logger
 from yolo26_app.core.predictor import YOLOPredictor
-from yolo26_app.ui.inference_page.cache import create_batch
+from yolo26_app.ui.inference_page.cache import create_batch, delete_batch, list_batches, read_batch
 
 logger = get_logger(__name__)
 
@@ -101,6 +106,7 @@ class _ExportWorker(QThread):
 
 
 class _BatchPredictWorker(QThread):
+    scanned_signal = pyqtSignal(int)
     progress_signal = pyqtSignal(int)
     done_signal = pyqtSignal(object)
     error_signal = pyqtSignal(str)
@@ -117,38 +123,80 @@ class _BatchPredictWorker(QThread):
         self._stop_flag = True
         self.stop_status_signal.emit("已请求停止，正在等待当前图片处理完成。")
 
+    @property
+    def stop_requested(self):
+        return self._stop_flag
+
+    def _scan_directory(self, directory):
+        extensions = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
+        cache_directory = self.cache_root.resolve()
+        paths = []
+        for root, dirs, files in os.walk(directory):
+            if self._stop_flag:
+                break
+            if Path(root).resolve().is_relative_to(cache_directory):
+                dirs.clear()
+                continue
+            dirs[:] = [name for name in dirs if (Path(root) / name).resolve() != cache_directory]
+            paths.extend(os.path.join(root, name) for name in files if Path(name).suffix.lower() in extensions)
+        return sorted(paths)
+
+    @staticmethod
+    def _save_image(batch, filename, annotated):
+        ok, encoded = cv2.imencode(".png", annotated)
+        if not ok:
+            raise ValueError(f"无法缓存图片: {filename}")
+        with (batch / filename).open("wb") as stream:
+            stream.write(memoryview(encoded))
+
     def run(self):
         batch = None
         completed = False
         try:
+            paths = self._scan_directory(self.paths) if isinstance(self.paths, (str, Path)) else self.paths
+            if self._stop_flag:
+                return
+            if not paths:
+                raise ValueError("所选目录中没有找到图片文件")
+            self.scanned_signal.emit(len(paths))
             batch = create_batch(self.cache_root)
             items = []
-            for index, path in enumerate(self.paths, 1):
-                if self._stop_flag:
-                    return
-                annotated, results = self.predictor.predict_image(
-                    path, conf=self.conf, iou=self.iou, **self.kwargs
-                )
-                if annotated is None or not annotated.size:
-                    raise ValueError(f"图片读取或推理失败: {path}")
-                ok, encoded = cv2.imencode('.png', annotated)
-                if not ok:
-                    raise ValueError(f"无法缓存图片: {path}")
-                try:
-                    count = len(results.boxes) if results is not None else 0
-                except (TypeError, AttributeError):
-                    count = 0
-                filename = f"{index:06d}.png"
-                (batch / filename).write_bytes(encoded.tobytes())
-                items.append({"source": path, "file": filename, "count": count})
-                self.progress_signal.emit(index)
+            pending = deque()
+            with ThreadPoolExecutor(max_workers=1) as writer:
+                for index, path in enumerate(paths, 1):
+                    if self._stop_flag:
+                        return
+                    annotated, results = self.predictor.predict_image(
+                        path, conf=self.conf, iou=self.iou, **self.kwargs
+                    )
+                    if self._stop_flag:
+                        return
+                    if annotated is None or not annotated.size:
+                        raise ValueError(f"图片读取或推理失败: {path}")
+                    try:
+                        count = len(results.boxes) if results is not None else 0
+                    except (TypeError, AttributeError):
+                        count = 0
+                    filename = f"{index:06d}.png"
+                    pending.append(writer.submit(self._save_image, batch, filename, annotated))
+                    items.append({"source": path, "file": filename, "count": count})
+                    if len(pending) == 2:
+                        pending.popleft().result()
+                        self.progress_signal.emit(index - 1)
+                while pending:
+                    pending.popleft().result()
+                    self.progress_signal.emit(len(items) - len(pending))
             if self._stop_flag:
                 return
             manifest = {"created_at": batch.name, "model": str(getattr(self.predictor, "model_path", "")),
                         "parameters": {"conf": self.conf, "iou": self.iou, **self.kwargs}, "images": items}
-            with (batch / "manifest.json").open("w", encoding="utf-8") as stream:
+            with (batch / "summary.json").open("w", encoding="utf-8") as stream:
+                json.dump({"count": len(items)}, stream)
+            temporary = batch / "manifest.tmp"
+            with temporary.open("w", encoding="utf-8") as stream:
                 json.dump(manifest, stream, ensure_ascii=False)
             if not self._stop_flag:
+                temporary.replace(batch / "manifest.json")
                 completed = True
                 self.done_signal.emit((batch, manifest))
         except Exception as exc:
@@ -160,6 +208,33 @@ class _BatchPredictWorker(QThread):
                     shutil.rmtree(batch)
                 except OSError as exc:
                     self.error_signal.emit(f"清理未完成缓存失败: {batch}: {exc}")
+
+
+class _BatchHistoryWorker(QThread):
+    def __init__(self, root, operation, path=None, *, readers=()):
+        super().__init__()
+        self.root, self.operation, self.path = root, operation, path
+        self.readers = readers
+        self.result = None
+        self.error = None
+        self.cancelled = False
+
+    def run(self):
+        try:
+            if self.operation == "list":
+                self.result = list_batches(self.root, summaries=True)
+            elif self.operation == "open":
+                self.result = self.path, read_batch(self.path)
+            elif self.operation == "delete":
+                for reader in self.readers:
+                    try:
+                        reader.wait()
+                    except RuntimeError:
+                        # A reader that has already been deleted has closed the file.
+                        pass
+                delete_batch(self.root, self.path)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            self.error = str(exc)
 
 
 class _BatchReadWorker(QThread):
@@ -197,6 +272,11 @@ class _BatchReadWorker(QThread):
             index, self._requested = self._requested, None
             self._mutex.unlock()
             for current in (index, index - 1, index + 1):
+                self._mutex.lock()
+                superseded = self._requested is not None or self._stopped
+                self._mutex.unlock()
+                if superseded:
+                    break
                 if not 0 <= current < len(self.items):
                     continue
                 try:
@@ -298,7 +378,10 @@ class _InferenceWorker(QThread):
 
     @property
     def is_busy(self) -> bool:
-        return self._busy
+        self._mutex.lock()
+        busy = self._busy
+        self._mutex.unlock()
+        return busy
 
     def submit(
         self,
@@ -310,7 +393,7 @@ class _InferenceWorker(QThread):
         max_det: int = 300,
     ) -> None:
         self._mutex.lock()
-        self._frame = frame.copy()
+        self._frame = frame
         self._conf = conf
         self._iou = iou
         self._imgsz = imgsz
@@ -355,11 +438,100 @@ class _InferenceWorker(QThread):
             except Exception:
                 annotated = frame
                 results = None
-            self.result_signal.emit(annotated, results)
-
             self._mutex.lock()
             self._busy = False
+            stopped = self._stop_flag
             self._mutex.unlock()
+            if not stopped:
+                self.result_signal.emit(annotated, results)
+
+
+class _CaptureWorker(QThread):
+    """Own the device and keep at most one frame waiting for the UI."""
+
+    def __init__(self, source, realsense=None):
+        super().__init__()
+        self.source = source
+        self.realsense = realsense
+        self.latest_only = realsense is not None or isinstance(source, int)
+        self.error = ""
+        self._condition = Condition()
+        self._stopped = False
+        self._frame = None
+        self._show_depth = False
+
+    def set_show_depth(self, checked):
+        with self._condition:
+            self._show_depth = checked
+
+    def take_frame(self):
+        with self._condition:
+            frame, self._frame = self._frame, None
+            self._condition.notify()
+            return frame
+
+    def stop(self):
+        with self._condition:
+            self._stopped = True
+            self._frame = None
+            self._condition.notify()
+
+    def run(self):
+        capture = None
+        started = None
+        count = 0
+        try:
+            if self.realsense is not None:
+                if not self.realsense.start(device_serial=self.source):
+                    raise OSError("无法打开 RealSense 设备")
+            else:
+                capture = cv2.VideoCapture(self.source)
+                if not capture.isOpened():
+                    raise OSError("无法打开视频源")
+            while True:
+                with self._condition:
+                    while not self._stopped and not self.latest_only and self._frame is not None:
+                        self._condition.wait()
+                    if self._stopped:
+                        break
+                    show_depth = self._show_depth
+
+                depth_image = None
+                if self.realsense is not None:
+                    frame, depth = self.realsense.get_frames()
+                    if frame is not None and show_depth and depth is not None:
+                        depth_image = self.realsense.colorize_depth(depth)
+                    if frame is not None:
+                        frame = frame.copy()
+                    if depth_image is not None:
+                        depth_image = cv2.cvtColor(depth_image, cv2.COLOR_RGB2BGR)
+                else:
+                    ok, frame = capture.read()
+                    if not ok:
+                        frame = None
+                if frame is None:
+                    if self.latest_only:
+                        raise OSError("无法继续读取摄像头画面")
+                    break
+
+                now = monotonic()
+                if started is None:
+                    started = now
+                count += 1
+                fps = (count - 1) / (now - started) if now > started else 0.0
+                with self._condition:
+                    if not self._stopped:
+                        self._frame = frame, depth_image, fps
+        except Exception as exc:
+            self.error = str(exc)
+        finally:
+            try:
+                if self.realsense is not None:
+                    self.realsense.stop()
+                elif capture is not None:
+                    capture.release()
+            except Exception as exc:
+                self.error = self.error or str(exc)
 
 
 class _ModelLoadWorker(QThread):

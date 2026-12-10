@@ -11,6 +11,7 @@ from PyQt6.QtGui import QPolygonF
 
 from yolo26_app.core.annotation_canvas import AnnotationItem
 from yolo26_app.core.model_session import ModelSession
+from yolo26_app.core.inference_precision import fp16_inference_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -40,28 +41,21 @@ class YOLOPreAnnotator:
 
     def predict_results(self, source, conf: float = 0.25):
         """Run YOLO prediction through the shared session lock when available."""
-        quantize = None
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                quantize = 16
-        except ImportError:
-            pass
-
-        predict_kwargs = {"source": source, "conf": conf, "verbose": False}
-        if quantize is not None:
-            predict_kwargs["quantize"] = quantize
-
         if self._session is not None:
             with self._session.lock:
                 model = self._session.model
                 if model is None:
                     return []
+                path = getattr(model, "ckpt_path", "") or getattr(model, "model_name", "")
+                predict_kwargs = {"source": source, "conf": conf, "verbose": False}
+                predict_kwargs.update(fp16_inference_kwargs(path, self._session.device))
                 return model.predict(**predict_kwargs)
 
         if self._model is None:
             return []
+        path = getattr(self._model, "ckpt_path", "") or getattr(self._model, "model_name", "")
+        predict_kwargs = {"source": source, "conf": conf, "verbose": False}
+        predict_kwargs.update(fp16_inference_kwargs(path))
         return self._model.predict(**predict_kwargs)
 
     def annotate(self, image_path: str, conf: float = 0.25, class_mapping: Optional[Dict[int, int]] = None) -> List[AnnotationItem]:
